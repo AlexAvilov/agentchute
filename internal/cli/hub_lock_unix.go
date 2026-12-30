@@ -44,6 +44,10 @@ func (m hubLockMode) flag() int {
 // rather than hangs; flock releases on process death, so a lane that dies never
 // leaves a stale lock behind.
 func acquireHubLocks(hubIDs []string, mode hubLockMode) (func(), error) {
+	return acquireHubLocksWithin(hubIDs, mode, hubLockTimeout)
+}
+
+func acquireHubLocksWithin(hubIDs []string, mode hubLockMode, timeout time.Duration) (func(), error) {
 	ids := append([]string(nil), hubIDs...)
 	sort.Strings(ids) // a stable order across callers is what prevents deadlock
 	var files []*os.File
@@ -79,7 +83,7 @@ func acquireHubLocks(hubIDs []string, mode hubLockMode) (func(), error) {
 			release()
 			return nil, err
 		}
-		deadline := time.Now().Add(hubLockTimeout)
+		deadline := time.Now().Add(timeout)
 		for {
 			err = syscall.Flock(int(f.Fd()), mode.flag()|syscall.LOCK_NB)
 			if err == nil {
@@ -90,7 +94,7 @@ func acquireHubLocks(hubIDs []string, mode hubLockMode) (func(), error) {
 				release()
 				return nil, err
 			}
-			if time.Now().After(deadline) {
+			if timeout <= 0 || time.Now().After(deadline) {
 				f.Close()
 				release()
 				return nil, hubLockBusyError(lockPath, mode)

@@ -16,6 +16,7 @@ Usage:
 
 Commands:
   setup          one-command control-repo setup; installs the runner wake path (the only supported path)
+  uninstall      remove AgentChute from this project and machine (--purge also deletes mail, keys and backups)
   init           scaffold a project for agentchute (writes AGENTCHUTE.md, loop dirs, enrollment blocks)
   serve          launch a wrapper under the PTY runner (serve lease + inbox polling + check-inbox injection; pull-only, no wake socket)
   send           send a message from one agent to another
