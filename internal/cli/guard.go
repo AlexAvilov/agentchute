@@ -243,7 +243,7 @@ var guardDispatchPrefixRE = regexp.MustCompile(`\bdispatch\b(?:[ \t]+--shim-dir(
 // this file's own test suite once both forms were exercised together.
 // `check` is deliberately absent (see the file header): a compound that
 // pairs it with any listed token is still denied whole by that token.
-var guardAgentchuteSubcmdRE = regexp.MustCompile(`(?:\$\{agentchute_bin:-agentchute\}|\$agentchute_bin|\b(?:agentchute|ac)\b)[ \t]+(ack|turn-end|update|setup|clean)\b`)
+var guardAgentchuteSubcmdRE = regexp.MustCompile(`(?:\$\{agentchute_bin:-agentchute\}|\$agentchute_bin|\b(?:agentchute|ac)\b)[ \t]+(ack|turn-end|update|setup|uninstall|clean)\b`)
 
 // guardStaleOwedHintCommand is the command `check` tells a lane to run when it
 // holds a stale reply obligation. It lives here, next to the deny rule that has
@@ -452,7 +452,7 @@ func evaluateGuardToolUse(agentIDFlag, controlRepo, loopDir string, use guardToo
 // path ending in it, the `ac` dispatcher, `$AGENTCHUTE_BIN` in any expansion
 // form — followed ANYWHERE later by a bus subcommand word. Applied to text
 // guardBusCommand has already normalized.
-var guardBusAfterBinaryRE = regexp.MustCompile(`(?s)\b(?:agentchute_bin|agentchute|ac)\b.*?\b(send|check|ack|turn-end|clean|setup|update)\b`)
+var guardBusAfterBinaryRE = regexp.MustCompile(`(?s)\b(?:agentchute_bin|agentchute|ac)\b.*?\b(send|check|ack|turn-end|clean|setup|uninstall|update)\b`)
 
 // guardBusQuoting is what the executing shell removes from a word before
 // running it: quotes, backslash escapes and line continuations. Dropping them

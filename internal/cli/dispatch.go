@@ -32,6 +32,7 @@ func init() {
 		"pending":      cmdPending,
 		"serve":        cmdServe,
 		"setup":        cmdSetup,
+		"uninstall":    cmdUninstall,
 		"update":       cmdUpdate,
 		"self-check":   cmdSelfCheck,
 		"identity":     cmdIdentity,

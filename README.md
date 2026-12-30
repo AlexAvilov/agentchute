@@ -51,6 +51,14 @@ Give the coordinator the example request above. Check your setup with `agentchut
 
 > **Known limit** — Automatic wake pauses at recognized confirmation prompts. It can still miss a dialog or submit a half-typed line. For a session you drive yourself, use `ac --attention manual serve claude` to prevent all automatic typing.
 
+## Uninstall
+
+From a regular terminal outside an `ac serve` agent pane, run `agentchute uninstall --dry-run` to preview the plan. By default it covers this project and the machine. Outside a project it covers only the machine. Other projects are not tracked, so run `agentchute uninstall --project-only` in each of them first.
+
+Run `agentchute uninstall` to stop this pool's local runners and remove AgentChute hooks, enrollment blocks, the installed `AGENTCHUTE.md`, empty mailboxes, managed `PATH` entries, the `ac` launcher and the `agentchute` binary. It keeps mail, unsent drafts, backups and local hub credentials. Add `--purge` to delete those too. With `--project-only`, both modes leave the binary and user settings installed.
+
+Review the plan before confirming. It lists what stays, including unrelated rules and any backup holding your only copy of earlier hooks. On a hub client, the plan prints the `agentchute hub authorize --revoke` command to run on the hub. If tracked project files change, commit those changes in Git.
+
 ## What it isn't
 
 AgentChute does not manage your terminal workspace, choose models, or plan the work.

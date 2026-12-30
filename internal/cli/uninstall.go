@@ -1,0 +1,630 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/agentchute/agentchute/internal/loop"
+)
+
+const uninstallHelp = `Usage: agentchute uninstall [--control-repo DIR] [--project-only] [--purge] [--dry-run] [--yes]
+
+Stop this project's local runners and remove AgentChute hooks, enrollment
+blocks, AGENTCHUTE.md, PATH entries, launchers and the program. Outside a
+project, only machine settings and software are removed. Run from a regular
+terminal outside an agent's pane. No hub connection is needed.
+
+Plain removal keeps mail, unsent drafts, backups and local hub credentials.
+Backups holding your only copy of earlier hooks always stay.
+
+  --control-repo DIR  use this checkout instead of the Git root or current folder
+  --project-only      clean this project and leave user settings and software installed
+  --purge             also delete mail, unsent drafts and AgentChute backups
+                      and, unless --project-only is set, hub keys and pinned hosts
+  --dry-run           print the plan without changing anything
+  --yes               apply the plan without asking for confirmation
+
+Other projects are not tracked. Run agentchute uninstall --project-only in
+each of them before removing the program.`
+
+type uninstallStep struct {
+	group, path, reason string
+	run                 func() error
+}
+
+type uninstallPlan struct {
+	root, home              string
+	resolvedHome            string
+	projectOnly, purge      bool
+	revokeFailed, muxFailed bool
+	steps                   []uninstallStep
+	problems                []error
+	linkBlockers            []error
+	loops                   []*loop.Config
+	stops                   map[int]uninstallLane
+	now                     time.Time
+	tracked                 map[string]bool
+	hubIDs                  []string
+	launcherBinaries        []string
+	delayed                 []uninstallStep
+	restore                 []func() error
+	scopeHome, lateMail     bool
+	ignoreKept              bool
+	retry                   string
+	checkout                string
+}
+
+var uninstallConfirm = func(question string) (bool, error) {
+	if runnerIsTerminal(os.Stdin) {
+		return promptSetupConfirm(question)
+	}
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return false, fmt.Errorf("confirmation requires a terminal or --yes")
+	}
+	defer tty.Close()
+	return promptConfirm(tty, os.Stdout, question)
+}
+
+func cmdUninstall(args []string) error {
+	p := &uninstallPlan{now: time.Now().UTC()}
+	var repo string
+	var dry, yes bool
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&repo, "control-repo", "", "")
+	fs.BoolVar(&p.projectOnly, "project-only", false, "")
+	fs.BoolVar(&p.purge, "purge", false, "")
+	fs.BoolVar(&dry, "dry-run", false, "")
+	fs.BoolVar(&yes, "yes", false, "")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("%w\n%s", err, uninstallHelp)
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments %q\n%s", fs.Args(), uninstallHelp)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
+		return errors.New("need an absolute home directory other than /")
+	}
+	p.home = filepath.Clean(home)
+	p.resolvedHome, _ = filepath.EvalSymlinks(p.home)
+	root, _, err := resolveInitRoot()
+	if repo != "" {
+		root, err = filepath.Abs(repo)
+	}
+	if err != nil {
+		return err
+	}
+	if err := rejectWipeSymlinkDir(root, true); err != nil {
+		return err
+	}
+	if env := strings.TrimSpace(os.Getenv("AGENTCHUTE_CONTROL_REPO")); repo == "" && env != "" {
+		if strings.HasPrefix(env, "ssh://") {
+			path := filepath.Join(root, loop.PointerFileName)
+			if _, err := uninstallStat(root, path); err != nil {
+				return fmt.Errorf("cannot verify %q against %s: %w", env, path, err)
+			}
+			data, _ := loop.ReadFileLimit(path, 1<<20)
+			target, _ := loop.ParsePointerFile(string(data))
+			a, e1 := loop.ParseRemoteURL(target)
+			b, e2 := loop.ParseRemoteURL(env)
+			if e1 != nil || e2 != nil || a.URL != b.URL {
+				return fmt.Errorf("AGENTCHUTE_CONTROL_REPO names %q but the pointer in %q names %q. Unset AGENTCHUTE_CONTROL_REPO or pass --control-repo explicitly", env, root, target)
+			}
+		} else if !setupPathsEquivalent(env, root) {
+			return fmt.Errorf("AGENTCHUTE_CONTROL_REPO names %q but this checkout is %q. Pass --control-repo explicitly", env, root)
+		}
+	}
+	p.checkout = root
+	p.scopeHome = setupPathsEquivalent(root, p.home)
+	if p.scopeHome && p.projectOnly {
+		for _, w := range hookWrappers {
+			path := filepath.Join(p.home, w.Dest)
+			if _, err := os.Lstat(path); err == nil {
+				p.left(path, "user-level hooks stay with --project-only")
+			}
+		}
+	}
+	if root != "/" && p.projectHere(root) {
+		p.root = root
+		p.tracked = uninstallTracked(root)
+		p.project()
+	} else if repo == "" {
+		for dir := filepath.Dir(root); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if info, err := uninstallStat(dir, filepath.Join(dir, fixedDotDirName, loopDirBaseName)); err == nil && info.IsDir() {
+				return fmt.Errorf("no project here, found an enclosing pool in %q. Run there or specify --control-repo", dir)
+			}
+		}
+	}
+	p.retry = "agentchute uninstall"
+	if p.root != "" || repo != "" {
+		p.retry += " --control-repo " + shellQuote(root)
+	}
+	if p.projectOnly {
+		p.retry += " --project-only"
+	}
+	if p.purge {
+		p.retry += " --purge"
+	}
+	if !p.projectOnly {
+		p.machine()
+	}
+	p.reportLeftovers(root)
+	p.stops, err = p.live()
+	var pids []int
+	for pid := range p.stops {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	for _, pid := range pids {
+		lane := p.stops[pid]
+		description := fmt.Sprintf("%s for %s (%s)", lane.kind, filepath.Base(lane.dir), p.display(lane.dir))
+		p.note("Stop", description, fmt.Sprintf("PID %d", pid))
+	}
+	err = errors.Join(err, p.hubBlockers(), errors.Join(p.linkBlockers...))
+	work := p.print(err, dry, yes)
+	if dry {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !work {
+		if len(p.problems) > 0 {
+			return fmt.Errorf("nothing changed. Fix the errors below and retry with %s\n%w", p.retry, errors.Join(p.problems...))
+		}
+		return nil
+	}
+	if !yes {
+		question := "Apply this uninstall plan? [y/N] "
+		if p.purge {
+			question = "Delete the listed mail, keys and backups permanently and uninstall? [y/N] "
+			if p.projectOnly {
+				question = "Delete this project's mail, state and backups permanently and uninstall? [y/N] "
+			}
+		}
+		ok, err := uninstallConfirm(question)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Println("Cancelled. Nothing changed.")
+			return nil
+		}
+	}
+	current, err := p.live()
+	if err != nil {
+		return p.blocked(err)
+	}
+	for pid, desc := range current {
+		if p.stops[pid] != desc {
+			return p.blocked(fmt.Errorf("a new AgentChute process (PID %d) started during confirmation. Nothing changed. Run uninstall again", pid))
+		}
+	}
+	release, err := p.lockHubs()
+	if err != nil {
+		return p.blocked(err)
+	}
+	defer release()
+	if err := p.stop(current); err != nil {
+		return p.blocked(err)
+	}
+	for i, s := range append(p.steps, p.delayed...) {
+		if i >= len(p.steps) && len(p.problems) > 0 {
+			break
+		}
+		if s.run != nil {
+			if err := s.run(); err != nil {
+				p.problems = append(p.problems, fmt.Errorf("%s: %w", s.path, err))
+			}
+		}
+	}
+	if len(p.problems) > 0 {
+		for _, restore := range p.restore {
+			if err := restore(); err != nil {
+				p.problems = append(p.problems, fmt.Errorf("restore for retry: %w", err))
+			}
+		}
+		return fmt.Errorf("incomplete uninstall. Fix the errors and retry with %s\n%w", p.retry, errors.Join(p.problems...))
+	}
+	fmt.Println("Uninstall complete.")
+	kept := false
+	for _, step := range append(p.steps, p.delayed...) {
+		if step.group != "Keep" {
+			continue
+		}
+		kept = true
+		item := p.display(step.path)
+		if p.projectOnly {
+			fmt.Printf("Kept %s.\n", item)
+		} else {
+			fmt.Printf("Kept %s. Delete by hand when no longer needed.\n", item)
+		}
+	}
+	if p.ignoreKept {
+		fmt.Println("Kept the AgentChute block in .gitignore. Remove only that marked block when the retained files are gone.")
+	}
+	if kept && p.projectOnly {
+		fmt.Printf("To remove retained project data, run %s --purge.\n", p.retry)
+	}
+	return nil
+}
+
+func (p *uninstallPlan) note(group, path, reason string) {
+	p.steps = append(p.steps, uninstallStep{group, path, reason, nil})
+}
+func (p *uninstallPlan) left(path, reason string) { p.note("Left alone", path, reason) }
+func (p *uninstallPlan) keep(path, reason string) {
+	if p.projectOnly {
+		reason += " (removed by --purge)"
+	}
+	p.note("Keep", path, reason)
+}
+func (p *uninstallPlan) problem(path string, err error) {
+	p.left(path, p.displayError(err))
+	p.problems = append(p.problems, fmt.Errorf("%s: %w", path, err))
+}
+
+// Shorten paths solely for display. Commands, hub URLs and file operations
+// keep their original spelling.
+func (p *uninstallPlan) display(path string) string {
+	if !filepath.IsAbs(path) {
+		return loop.OneLine(path, 4096)
+	}
+	if p.root != "" && pathUnderRoot(path, p.root) {
+		if rel, err := filepath.Rel(p.root, path); err == nil {
+			return loop.OneLine(rel, 4096)
+		}
+	}
+	short := displayHomePath(path)
+	// The running program is resolved even when HOME uses a /var alias.
+	if short == path && p.resolvedHome != "" && pathUnderRoot(path, p.resolvedHome) {
+		if rel, err := filepath.Rel(p.resolvedHome, path); err == nil {
+			short = filepath.Join("~", rel)
+		}
+	}
+	return loop.OneLine(short, 4096)
+}
+
+func (p *uninstallPlan) displayError(err error) string {
+	text := err.Error()
+	if p.root != "" {
+		text = strings.ReplaceAll(text, p.root+"/", "")
+	}
+	return strings.ReplaceAll(text, p.home+"/", "~/")
+}
+
+func (p *uninstallPlan) blocked(err error) error {
+	fmt.Println("Cannot run now")
+	for _, line := range strings.Split(p.displayError(err), "\n") {
+		fmt.Printf("  %s\n", loop.OneLine(line, 4096))
+	}
+	return err
+}
+
+func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
+	fmt.Println("Uninstall plan")
+	if p.root != "" {
+		fmt.Printf("Project %s\n", loop.OneLine(displayHomePath(p.root), 4096))
+	} else if !p.projectOnly {
+		fmt.Printf("No project found in %s. Only machine settings and software are in scope.\n", p.display(p.checkout))
+	}
+	if !p.projectOnly {
+		fmt.Println("Other projects and checkouts are not tracked. Run agentchute uninstall --project-only in each first.")
+	}
+	work := false
+	kept := false
+	for _, group := range []string{"Stop", "Remove", "Edit", "Keep", "Left alone"} {
+		shown := false
+		for _, s := range append(p.steps, p.delayed...) {
+			if s.group != group {
+				continue
+			}
+			if !shown {
+				fmt.Println(group)
+				shown = true
+			}
+			reason := s.reason
+			if group == "Keep" {
+				kept = true
+			}
+			if p.tracked[s.path] && (group == "Remove" || group == "Edit") {
+				reason += " (in git: commit the change)"
+			}
+			fmt.Printf("  %s — %s\n", p.display(s.path), loop.OneLine(reason, 4096))
+			if s.run != nil || group == "Stop" {
+				work = true
+			}
+		}
+	}
+	if kept {
+		switch {
+		case dry:
+			fmt.Println("To delete the items under Keep too, run with --purge.")
+		case !yes && work && blocker == nil:
+			fmt.Println("To delete these too, answer no and run again with --purge.")
+		}
+	}
+	if blocker != nil {
+		p.blocked(blocker)
+	} else if !work && len(p.problems) == 0 {
+		fmt.Println("Nothing left to do.")
+	}
+	return work
+}
+
+var errUninstallSymlink = errors.New("symlink")
+
+// Recheck every component from the trusted root, even for a file that was
+// absent at planning time. A profile or checkout can change during the prompt.
+func uninstallStat(root, path string) (os.FileInfo, error) {
+	if !filepath.IsAbs(root) || root == "/" || !pathUnderRoot(path, root) {
+		return nil, fmt.Errorf("outside %q", root)
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectWipeSymlinkDir(root, false); err != nil {
+		return nil, err
+	}
+	current := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w at %s", errUninstallSymlink, current)
+		}
+		if current == path {
+			return info, nil
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("not a directory at %s", current)
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func (p *uninstallPlan) inspect(root, path string, dir bool) os.FileInfo {
+	info, err := uninstallStat(root, path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			p.problem(path, err)
+		}
+		return nil
+	}
+	if dir != info.IsDir() || !dir && !info.Mode().IsRegular() {
+		p.problem(path, errors.New("unexpected file type"))
+		return nil
+	}
+	return info
+}
+
+func (p *uninstallPlan) read(root, path string) ([]byte, os.FileInfo) {
+	info := p.inspect(root, path, false)
+	if info == nil {
+		return nil, nil
+	}
+	data, err := loop.ReadFileLimit(path, 16<<20)
+	if err != nil {
+		p.problem(path, err)
+		return nil, nil
+	}
+	return data, info
+}
+
+func (p *uninstallPlan) action(group, root, path, why string, info os.FileInfo, apply func() error) {
+	p.steps = append(p.steps, uninstallStep{group, path, why, func() error {
+		now, err := uninstallStat(root, path)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, now) || info.Mode() != now.Mode() || (!info.IsDir() && (now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()))) {
+			return errors.New("changed since the plan was printed")
+		}
+		return apply()
+	}})
+}
+
+func (p *uninstallPlan) remove(root, path, why string, info os.FileInfo) {
+	p.action("Remove", root, path, why, info, func() error {
+		if p.revokeFailed && path == filepath.Join(p.root, "AGENTCHUTE.md") {
+			return errors.New("kept spec for another attempt to revoke hub keys")
+		}
+		if strings.Contains(filepath.Base(path), hookBackupSuffix) && len(p.problems) > 0 {
+			return errors.New("kept backup after a failed step")
+		}
+		return os.Remove(path)
+	})
+}
+
+func (p *uninstallPlan) emptyDir(root, path string) {
+	info := p.inspect(root, path, true)
+	if info == nil {
+		return
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		p.problem(path, err)
+		return
+	}
+	// A pre-existing empty directory by itself proves no ownership.
+	if len(entries) == 0 && filepath.Base(path) != ".agentchute" && filepath.Base(path) != "bin" {
+		return
+	}
+	for _, e := range entries {
+		found := false
+		for _, s := range p.steps {
+			if s.group == "Remove" && s.path == filepath.Join(path, e.Name()) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+	}
+	p.action("Remove", root, path, "directory (if empty after cleanup)", info, func() error {
+		if path == filepath.Join(p.root, fixedDotDirName) && (p.revokeFailed || p.lateMail) {
+			return nil
+		}
+		err := os.Remove(path)
+		if !p.purge && errors.Is(err, syscall.ENOTEMPTY) {
+			return nil
+		}
+		return err
+	})
+}
+
+func (p *uninstallPlan) edit(root, path, why string, info os.FileInfo, old, next []byte, backup bool) {
+	if (old == nil) == (next == nil) && bytes.Equal(old, next) {
+		return
+	}
+	group := "Edit"
+	if next == nil {
+		group = "Remove"
+	}
+	if backup && !p.purge && next != nil {
+		base := path + hookBackupSuffix + p.now.Format("20060102T150405Z")
+		name := base
+		for i := 2; i <= 1000; i++ {
+			if _, err := os.Lstat(name); os.IsNotExist(err) {
+				break
+			}
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		p.note("Keep", name, "backup created before editing (skipped with --purge)")
+	}
+	p.action(group, root, path, why, info, func() error {
+		if path == filepath.Join(p.root, ".gitignore") {
+			if p.lateMail || p.revokeFailed {
+				fmt.Println("Kept ignore rules because pool files remain.")
+				return nil
+			}
+		}
+		current, err := loop.ReadFileLimit(path, 16<<20)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, old) {
+			return errors.New("content changed since the plan was printed")
+		}
+		if info.Mode().Perm()&0222 == 0 {
+			return errors.New("file is read-only")
+		}
+		if next == nil {
+			return os.Remove(path)
+		}
+		if backup && !p.purge {
+			name, err := writeHookBackup(path, old, p.now)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Backup saved to %s\n", p.display(name))
+		}
+		return uninstallWrite(path, next, info.Mode().Perm())
+	})
+}
+
+func uninstallWrite(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp_uninstall-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(mode)
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func (p *uninstallPlan) projectHere(root string) bool {
+	for _, name := range []string{"AGENTCHUTE.md", ".agentchute/loop", loop.PointerFileName} {
+		if _, err := uninstallStat(root, filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	files := []string{"AGENTS.md", ".gitignore"}
+	for _, w := range wrapperTargets {
+		files = append(files, w.Filename)
+	}
+	if !p.scopeHome {
+		for _, w := range hookWrappers {
+			files = append(files, w.Dest)
+		}
+	}
+	var notices []uninstallStep
+	for _, name := range files {
+		path := filepath.Join(root, name)
+		info, err := uninstallStat(root, path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if errors.Is(err, errUninstallSymlink) && name != ".gitignore" {
+			kind := enrollmentLink
+			if strings.HasSuffix(name, ".json") {
+				kind = hookLink
+			}
+			_, remove, reason := inspectUninstallLink(path, kind)
+			if remove != "" {
+				return true
+			}
+			notices = append(notices, uninstallStep{"Left alone", path, reason, nil})
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := loop.ReadFileLimit(path, 16<<20)
+		if err == nil && (bytes.Contains(data, []byte("<!-- agentchute-enrollment")) || bytes.Contains(data, []byte("# agentchute-gitignore")) || strings.HasSuffix(name, ".json") && hookSubcmdTokenRE.Match(data)) {
+			return true
+		}
+	}
+	p.steps = append(p.steps, notices...)
+	return false
+}
+
+func uninstallTracked(root string) map[string]bool {
+	tracked := map[string]bool{}
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
+		return tracked
+	}
+	data, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		return tracked
+	}
+	for _, name := range strings.Split(string(data), "\x00") {
+		if name != "" {
+			tracked[filepath.Join(root, name)] = true
+		}
+	}
+	return tracked
+}
+
+func uninstallSource(dir string) bool {
+	data, err := loop.ReadFileLimit(filepath.Join(dir, "go.mod"), 1<<20)
+	return err == nil && strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0]) == "module github.com/agentchute/agentchute"
+}

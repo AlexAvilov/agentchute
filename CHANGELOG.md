@@ -4,6 +4,12 @@ All releases of the agentchute reference CLI. The protocol spec itself ([`AGENTC
 
 The repo follows a release-squash convention: each release lands on `main` as a single squash commit, then is tagged. Intermediate tags between release squashes (e.g., feature branches) are not part of the main release history. (v0.9.0 was landed as a sequence of dual-gated PRs rather than one squash.)
 
+## v1.9.0 (2026-12-30) — uninstall
+
+- **Uninstall.** Added `agentchute uninstall` (`--dry-run`, `--project-only`, `--purge`, `--yes`) to stop local runners and remove managed files, hooks, PATH entries, launchers and the binary. Plain removal keeps mail, unsent drafts, backups and local hub credentials. `--purge` deletes them except for backups holding your only copy of earlier hooks.
+
+The mail format, SSH wire and registration format are unchanged. See the [upgrade instructions](docs/releases/v1.9.0.md).
+
 ## v1.8.2 (2026-12-19) — shorter enrollment and safer project defaults
 
 - **Automatic wake.** The runner defers its cue and interrupt at recognized confirmation prompts. Detection is best effort. Manual attention still prevents all automatic typing.
