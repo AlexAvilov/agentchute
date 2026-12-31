@@ -4,6 +4,13 @@ All releases of the agentchute reference CLI. The protocol spec itself ([`AGENTC
 
 The repo follows a release-squash convention: each release lands on `main` as a single squash commit, then is tagged. Intermediate tags between release squashes (e.g., feature branches) are not part of the main release history. (v0.9.0 was landed as a sequence of dual-gated PRs rather than one squash.)
 
+## v1.9.3 (2026-12-31) — remove from one folder, warning about other folders
+
+- **Remove.** Added `agentchute remove` (`--dry-run`, `--purge`, `--yes`) to take AgentChute out of one folder and keep the program, user settings and every other folder. It is the same as `agentchute uninstall --project-only`.
+- **Other folders.** `agentchute uninstall` lists every other folder under your home that still has AgentChute files and warns before asking, because they can only be cleaned by hand once the program is gone. The confirmation repeats the count. Those folders are not changed.
+
+The mail format, SSH wire and registration format are unchanged. See the [upgrade instructions](docs/releases/v1.9.3.md).
+
 ## v1.9.2 (2026-12-31) — uninstall cleans parent folders
 
 - **Parent folders.** `agentchute uninstall` also cleans a parent folder that has its own AgentChute instructions, by the rules of `--project-only` there. The plan names the folder, lists its changes in a separate block and repeats it in the confirmation. `--project-only` lists parent folders without changing them.

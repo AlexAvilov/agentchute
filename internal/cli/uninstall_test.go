@@ -231,7 +231,7 @@ func TestUninstallApprovalAndScope(t *testing.T) {
 	f.setup()
 	before := uninstallTree(t, f.base)
 	out := f.ok("--purge", "--dry-run")
-	if !strings.Contains(out, "--project-only") {
+	if !strings.Contains(out, "No other folders with AgentChute files found. Searched your home folder 4 levels deep") {
 		t.Fatal(out)
 	}
 	assertUninstallTree(t, f.base, before)
@@ -493,7 +493,7 @@ func TestUninstallOtherProjects(t *testing.T) {
 				return
 			}
 			if !strings.Contains(preview, "Stop\n  agent sam in ~/other — PID 771") || strings.Contains(preview, "Cannot run now") ||
-				strings.Count(preview, "~/other — AgentChute files stay") != 1 || !strings.Contains(preview, "agentchute uninstall --project-only") ||
+				strings.Count(preview, "\n  ~/other\n") != 1 || !strings.Contains(preview, "Warning: other folders still have AgentChute files") || !strings.Contains(preview, "run agentchute remove there") ||
 				strings.Contains(preview, "fresh local registration") {
 				t.Fatal(preview)
 			}
@@ -1573,7 +1573,7 @@ func TestUninstallParentFolder(t *testing.T) {
 				assertUninstallTree(t, f.base, before)
 			case "project-only":
 				out := f.ok("--project-only", "--yes")
-				if strings.Contains(out, "cleaned") || !strings.Contains(out, "  "+name+" — parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute uninstall --project-only there") {
+				if strings.Contains(out, "cleaned") || !strings.Contains(out, "  "+name+" — parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute remove there") {
 					t.Fatal(out)
 				}
 				if !strings.Contains(string(mustRead(t, notes)), marker) {
@@ -1643,7 +1643,7 @@ func TestUninstallParentFolder(t *testing.T) {
 				var asked string
 				uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
 				out := f.ok()
-				if signals != 1 || strings.Count(out, "  agent sam in ") != 1 || strings.Count(out, "Stopped agent sam in ") != 1 || strings.Contains(out, "AgentChute files stay") {
+				if signals != 1 || strings.Count(out, "  agent sam in ") != 1 || strings.Count(out, "Stopped agent sam in ") != 1 || strings.Contains(out, "Warning: other folders") {
 					t.Fatal(signals, out)
 				}
 				if asked != "Parent folder "+name+" will be cleaned too. Stop 1 running agent and apply this uninstall plan? [y/N] " {
@@ -1903,4 +1903,217 @@ func TestUninstallParentOnlyOutsideLink(t *testing.T) {
 	if os.IsNotExist(gone) && !strings.Contains(out, "CLAUDE.md links to") && !strings.Contains(out, filepath.Join(f.base, "CLAUDE.md")) {
 		t.Errorf("program removed; the linked parent CLAUDE.md with an AgentChute block is never mentioned")
 	}
+}
+
+// install sets AgentChute up in one more folder.
+func (f *uninstallFixture) install(dir string) {
+	f.t.Helper()
+	mustMkdir(f.t, dir)
+	_, _, err := captureStdoutStderr(f.t, func() error {
+		return cmdSetup([]string{"--control-repo", dir, "--yes", "--wake", "runner", "--wrappers", strings.Join(setupWrapperNames(), ","), "--profile", filepath.Join(f.home, ".zshrc")})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Once the program is gone other folders can only be cleaned by hand, so a
+// machine uninstall lists them and warns before asking. It never changes them.
+func TestUninstallWarnsAboutOtherInstalls(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	app, lib := filepath.Join(f.home, "work", "app"), filepath.Join(f.home, "work", "lib")
+	f.install(app)
+	deep := filepath.Join(f.home, "a", "b", "c", "d", "e")
+	hidden := filepath.Join(f.home, ".cache", "proj")
+	f.install(deep)
+	f.install(hidden)
+	// A folder that was cleaned before and holds only kept mail is not one.
+	mustWrite(t, filepath.Join(f.home, "old", ".agentchute", "loop", "archive", "sam", "mail.md"), []byte("keep"))
+	before := uninstallTree(t, f.home)
+	out := f.ok("--dry-run")
+	want := "Warning: other folders still have AgentChute files, and this uninstall does not clean them\n  ~/work/app\n  Once the program is gone they can only be cleaned by hand. To clean one first, cancel and run agentchute remove there.\n"
+	if !strings.Contains(out, want) || strings.Contains(out, "~/a/b") || strings.Contains(out, "~/old") || strings.Contains(out, "~/.cache") {
+		t.Fatal(out)
+	}
+	assertUninstallTree(t, f.home, before)
+	if out := f.ok("--project-only", "--dry-run"); strings.Contains(out, "Warning") || strings.Contains(out, "other folders") {
+		t.Fatal(out)
+	}
+	f.install(lib)
+	others := map[string]map[string]uninstallFile{app: uninstallTree(t, app), lib: uninstallTree(t, lib)}
+	var asked string
+	uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
+	out = f.ok()
+	if asked != "2 other folders keep their AgentChute files. No running agents to stop. Apply this uninstall plan? [y/N] " {
+		t.Fatalf("asked %q", asked)
+	}
+	if !strings.Contains(out, "  ~/work/app\n  ~/work/lib\n") || !strings.Contains(out, "Uninstall complete.") {
+		t.Fatal(out)
+	}
+	mustNotExist(t, f.bin)
+	for dir, tree := range others {
+		assertUninstallTree(t, dir, tree)
+	}
+}
+
+func TestUninstallOneOtherInstallQuestion(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.install(filepath.Join(f.home, "app"))
+	var asked string
+	uninstallConfirm = func(q string) (bool, error) { asked = q; return false, nil }
+	f.ok()
+	if asked != "1 other folder keeps its AgentChute files. No running agents to stop. Apply this uninstall plan? [y/N] " {
+		t.Fatalf("asked %q", asked)
+	}
+}
+
+// remove cleans one folder and leaves the program, user settings and every
+// other folder as they are.
+func TestRemoveOneFolder(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	app := filepath.Join(f.home, "app")
+	f.install(app)
+	mail := filepath.Join(f.ld, "archive", "sam", "mail.md")
+	mustWrite(t, mail, []byte("keep"))
+	machine := uninstallTree(t, f.home)
+	run := func(args ...string) (string, error) {
+		out, _, err := captureStdoutStderr(t, func() error { return cmdRemove(append([]string{"--control-repo", f.root}, args...)) })
+		return out, err
+	}
+	if _, err := run("--project-only"); err == nil || !strings.Contains(err.Error(), "Usage: agentchute remove ") {
+		t.Fatal(err)
+	}
+	before := uninstallTree(t, f.root)
+	out, err := run("--dry-run")
+	if err != nil || strings.Contains(out, "Warning") || strings.Contains(out, "~/.zshrc") {
+		t.Fatal(err, out)
+	}
+	assertUninstallTree(t, f.root, before)
+	var asked string
+	uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
+	out, err = run()
+	if err != nil || asked != "No running agents to stop. Apply this removal plan? [y/N] " {
+		t.Fatal(err, asked, out)
+	}
+	if !strings.HasPrefix(out, "Removal plan (this folder only, the program stays)\n") || !strings.Contains(out, "AgentChute removed from "+displayHomePath(f.root)+". The program and other folders are unchanged.\n") || strings.Contains(out, "Uninstall") {
+		t.Fatal(out)
+	}
+	if !strings.Contains(out, "To remove retained project data, run agentchute remove --control-repo "+shellQuote(f.root)+" --purge.") {
+		t.Fatal(out)
+	}
+	assertUninstallTree(t, f.home, machine)
+	mustExist(t, f.bin)
+	mustExist(t, mail)
+	if _, err := os.Lstat(filepath.Join(f.root, "AGENTCHUTE.md")); !os.IsNotExist(err) {
+		t.Fatal("folder was not cleaned")
+	}
+	if out, err = run("--purge", "--yes"); err != nil {
+		t.Fatal(err, out)
+	}
+	mustNotExist(t, mail)
+	assertUninstallTree(t, f.home, machine)
+}
+
+// A folder prepared with prepare-pool has blocks but no spec or pool.
+func TestUninstallWarnsAboutPreparedFolder(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	target := filepath.Join(f.home, "member")
+	mustMkdir(t, target)
+	if _, _, err := captureStdoutStderr(t, func() error {
+		return cmdPreparePool([]string{"--target", target, "--control-repo", f.root, "--yes"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "AGENTCHUTE.md")); err == nil {
+		t.Skip("prepare-pool wrote a spec file")
+	}
+	plan, _, err := captureStdoutStderr(t, func() error { return cmdRemove([]string{"--control-repo", target, "--dry-run"}) })
+	if err != nil || !strings.Contains(plan, "remove AgentChute enrollment block") {
+		t.Fatal(err, plan)
+	}
+	out := f.ok("--dry-run")
+	if !strings.Contains(out, "\n  ~/member\n") {
+		t.Fatalf("remove would clean ~/member, but uninstall does not warn about it:\n%s", out[strings.Index(out, "other folders"):])
+	}
+}
+
+// AgentChute set up in the home folder itself is another installation.
+func TestUninstallWarnsAboutHome(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.install(f.home)
+	out := f.ok("--yes")
+	data, err := os.ReadFile(filepath.Join(f.home, "CLAUDE.md"))
+	if err == nil && strings.Contains(string(data), "agentchute-enrollment") && strings.Contains(out, "No other folders with AgentChute files found.") {
+		t.Fatal("home keeps its AgentChute instructions, the program is gone, and the plan said no other folder has AgentChute files")
+	}
+}
+
+// On a disk that ignores letter case, the project typed in another case is
+// still the project, not another folder.
+func TestUninstallOtherFoldersLetterCaseFromShell(t *testing.T) {
+	f := newUninstall(t)
+	mustWrite(t, f.bin, []byte("test program"))
+	proj := filepath.Join(f.home, "Projects", "resume")
+	f.install(proj)
+	typed := filepath.Join(f.home, "projects", "resume")
+	if _, err := os.Lstat(typed); err != nil {
+		t.Skip("this disk tells letter case apart")
+	}
+	t.Setenv("PWD", typed) // what the shell exports after `cd ~/projects/resume`
+	var out string
+	var err error
+	withCwd(t, typed, func() {
+		out, _, err = captureStdoutStderr(t, func() error { return cmdUninstall([]string{"--dry-run"}) })
+	})
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	t.Logf("%s", strings.SplitN(out, "\n", 3)[1])
+	if got := listed(out); len(got) != 0 {
+		t.Errorf("the project being uninstalled is listed as another folder that is not cleaned: %v", got)
+	}
+}
+
+// The same for --control-repo and a parent folder.
+func TestUninstallOtherFoldersLetterCase(t *testing.T) {
+	f := newUninstall(t)
+	mustWrite(t, f.bin, []byte("test program"))
+	parent := filepath.Join(f.home, "Work")
+	proj := filepath.Join(parent, "App")
+	f.install(proj)
+	f.install(parent)
+	typed := filepath.Join(f.home, "work", "app")
+	if _, err := os.Lstat(typed); err != nil {
+		t.Skip("this disk tells letter case apart")
+	}
+	var asked string
+	uninstallConfirm = func(q string) (bool, error) { asked = q; return false, nil }
+	out, _, err := captureStdoutStderr(t, func() error { return cmdUninstall([]string{"--control-repo", typed}) })
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if got := listed(out); len(got) != 0 {
+		t.Errorf("the project and its cleaned parent are listed as other folders that are not cleaned: %v\nasked %q", got, asked)
+	}
+}
+
+// listed returns the folders named in the plan's other-folders warning.
+func listed(out string) []string {
+	i := strings.Index(out, "Warning: other folders")
+	if i < 0 {
+		return nil
+	}
+	var dirs []string
+	for _, line := range strings.Split(out[i:], "\n")[1:] {
+		if strings.HasPrefix(line, "  Once the program") {
+			break
+		}
+		dirs = append(dirs, strings.TrimSpace(line))
+	}
+	return dirs
 }

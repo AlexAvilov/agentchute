@@ -29,8 +29,10 @@ A parent folder that has its own AgentChute instructions is cleaned too,
 because agents in this project read them. The plan names it before asking.
 With --project-only, parent folders are only listed.
 
-Other projects keep their files. To clean them too, run
-agentchute uninstall --project-only in each before removing the program.
+Other folders keep their files. The plan lists every other folder under
+your home that still has AgentChute files and warns before asking, because
+once the program is gone they can only be cleaned by hand. To clean one
+first, run agentchute remove there.
 Close any hub sessions or agents the plan cannot verify and try again.
 Uninstall never connects to a hub.
 
@@ -40,8 +42,26 @@ Backups holding your only copy of earlier hooks always stay.
   --control-repo DIR  use this checkout instead of the Git root or current folder
   --project-only      stop agents and clean files only in this project
                       keep user settings and the program
+                      (the same as agentchute remove)
   --purge             also delete mail, unsent drafts and AgentChute backups
                       and, unless --project-only is set, hub keys and pinned hosts
+  --dry-run           print the plan without changing anything
+  --yes               apply the plan, including stops, without asking`
+
+const removeHelp = `Usage: agentchute remove [--control-repo DIR] [--purge] [--dry-run] [--yes]
+
+Remove AgentChute from this folder only. The program, your user settings
+and every other folder stay as they are, so AgentChute keeps working
+elsewhere. Run from a regular terminal outside an agent's pane and review
+the plan before confirming.
+
+remove stops this folder's agents and removes its hooks, enrollment blocks
+and installed AGENTCHUTE.md. It keeps mail, unsent drafts and backups.
+Parent folders are not changed. The plan lists any that still have
+AgentChute instructions.
+
+  --control-repo DIR  use this folder instead of the Git root or current folder
+  --purge             also delete this folder's mail, unsent drafts and backups
   --dry-run           print the plan without changing anything
   --yes               apply the plan, including stops, without asking`
 
@@ -73,6 +93,11 @@ type uninstallPlan struct {
 	// parent marks a plan for an enclosing folder. parents holds those plans.
 	parent  bool
 	parents []*uninstallPlan
+	// others are folders this run leaves with AgentChute files. searched says
+	// the search of home finished. oneFolder is the remove command.
+	others    []string
+	searched  bool
+	oneFolder bool
 }
 
 var uninstallConfirm = func(question string) (bool, error) {
@@ -87,14 +112,25 @@ var uninstallConfirm = func(question string) (bool, error) {
 	return promptConfirm(tty, os.Stdout, question)
 }
 
-func cmdUninstall(args []string) error {
-	p := &uninstallPlan{now: time.Now().UTC()}
+func cmdUninstall(args []string) error { return runUninstall(args, false) }
+
+// remove is uninstall limited to one folder: the program and other folders stay.
+func cmdRemove(args []string) error { return runUninstall(args, true) }
+
+func runUninstall(args []string, oneFolder bool) error {
+	p := &uninstallPlan{now: time.Now().UTC(), projectOnly: oneFolder, oneFolder: oneFolder}
 	var repo string
 	var dry, yes bool
-	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	name, uninstallHelp := "uninstall", uninstallHelp
+	if oneFolder {
+		name, uninstallHelp = "remove", removeHelp
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&repo, "control-repo", "", "")
-	fs.BoolVar(&p.projectOnly, "project-only", false, "")
+	if !oneFolder {
+		fs.BoolVar(&p.projectOnly, "project-only", false, "")
+	}
 	fs.BoolVar(&p.purge, "purge", false, "")
 	fs.BoolVar(&dry, "dry-run", false, "")
 	fs.BoolVar(&yes, "yes", false, "")
@@ -146,7 +182,11 @@ func cmdUninstall(args []string) error {
 		for _, w := range hookWrappers {
 			path := filepath.Join(p.home, w.Dest)
 			if _, err := os.Lstat(path); err == nil {
-				p.left(path, "user-level hooks stay with --project-only")
+				reason := "user-level hooks stay with --project-only"
+				if p.oneFolder {
+					reason = "user-level hooks stay. Only agentchute uninstall removes them"
+				}
+				p.left(path, reason)
 			}
 		}
 	}
@@ -161,11 +201,11 @@ func cmdUninstall(args []string) error {
 			}
 		}
 	}
-	p.retry = "agentchute uninstall"
+	p.retry = "agentchute " + name
 	if p.root != "" || repo != "" {
 		p.retry += " --control-repo " + shellQuote(root)
 	}
-	if p.projectOnly {
+	if p.projectOnly && !oneFolder {
 		p.retry += " --project-only"
 	}
 	if p.purge {
@@ -210,8 +250,11 @@ func cmdUninstall(args []string) error {
 		}
 		if !cleaned {
 			otherProjects[lane.project] = true
-			p.left(lane.project, "AgentChute files stay. To remove them, run agentchute uninstall --project-only there first")
+			p.others = append(p.others, lane.project)
 		}
+	}
+	if !p.projectOnly {
+		p.otherInstalls()
 	}
 	err = errors.Join(err, p.hubBlockers(), errors.Join(p.linkBlockers...))
 	work := p.print(err, dry, yes)
@@ -233,6 +276,9 @@ func cmdUninstall(args []string) error {
 	}
 	if !yes {
 		question := "Apply this uninstall plan"
+		if p.oneFolder {
+			question = "Apply this removal plan"
+		}
 		if p.purge {
 			items := "the listed mail, keys and backups"
 			if p.projectOnly {
@@ -248,6 +294,11 @@ func cmdUninstall(args []string) error {
 			question = fmt.Sprintf("Stop %d running %s and %s", n, noun, strings.ToLower(question))
 		} else {
 			question = "No running agents to stop. " + question
+		}
+		if n := len(p.others); n == 1 {
+			question = "1 other folder keeps its AgentChute files. " + question
+		} else if n > 1 {
+			question = fmt.Sprintf("%d other folders keep their AgentChute files. ", n) + question
 		}
 		for i := len(p.parents) - 1; i >= 0; i-- {
 			question = fmt.Sprintf("Parent folder %s will be cleaned too. ", p.parents[i].name()) + question
@@ -320,9 +371,17 @@ func cmdUninstall(args []string) error {
 				p.problems = append(p.problems, fmt.Errorf("restore for retry: %w", err))
 			}
 		}
-		return fmt.Errorf("incomplete uninstall. Fix the errors and retry with %s\n%w", p.retry, errors.Join(p.problems...))
+		what := "uninstall"
+		if p.oneFolder {
+			what = "removal"
+		}
+		return fmt.Errorf("incomplete %s. Fix the errors and retry with %s\n%w", what, p.retry, errors.Join(p.problems...))
 	}
-	fmt.Println("Uninstall complete.")
+	if p.oneFolder {
+		fmt.Printf("AgentChute removed from %s. The program and other folders are unchanged.\n", loop.OneLine(displayHomePath(root), 4096))
+	} else {
+		fmt.Println("Uninstall complete.")
+	}
 	kept := false
 	for _, plan := range append([]*uninstallPlan{p}, p.parents...) {
 		for _, step := range append(plan.steps, plan.delayed...) {
@@ -381,7 +440,7 @@ func (p *uninstallPlan) parentFolders(start string) {
 			continue
 		}
 		if p.projectOnly {
-			p.left(dir, "parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute uninstall --project-only there")
+			p.left(dir, "parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute remove there")
 			continue
 		}
 		q.tracked = uninstallTracked(dir)
@@ -401,6 +460,148 @@ func (p *uninstallPlan) parentFolders(start string) {
 }
 
 func (p *uninstallPlan) name() string { return loop.OneLine(displayHomePath(p.root), 4096) }
+
+// How deep under home the search for other installations goes, and how many
+// folders it may visit before it gives up and says so.
+const (
+	uninstallSearchDepth = 4
+	uninstallSearchLimit = 100000
+)
+
+// Folders under home that hold no projects, or cost a lot to walk.
+var uninstallSearchSkip = map[string]bool{"Library": true, "node_modules": true, "Pictures": true, "Music": true, "Movies": true, "Applications": true}
+
+// Once the program is gone, AgentChute files in other folders can only be
+// cleaned by hand. Find those folders under home, and home itself, so the
+// plan can warn first. Nothing in them is changed.
+func (p *uninstallPlan) otherInstalls() {
+	// Know a folder by its file identity, not its path text: a typed path
+	// can differ from the name on disk in letter case or through a link.
+	type fileID struct{ dev, ino uint64 }
+	identity := func(info os.FileInfo) (fileID, bool) {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fileID{}, false
+		}
+		return fileID{uint64(st.Dev), uint64(st.Ino)}, true
+	}
+	handled := map[fileID]bool{}
+	handle := func(path string) {
+		if info, err := os.Stat(path); err == nil {
+			if id, ok := identity(info); ok {
+				handled[id] = true
+			}
+		}
+	}
+	if p.root != "" {
+		handle(p.root)
+	}
+	for _, q := range p.parents {
+		handle(q.root)
+	}
+	for _, known := range p.others {
+		handle(known)
+	}
+	// Stay on home's own disk. A mount inside home can be slow or dead.
+	root, err := os.Stat(p.home)
+	if err != nil {
+		return
+	}
+	home, ok := identity(root)
+	if !ok {
+		return
+	}
+	p.searched = true
+	// Say what is going on only when a large home makes the search slow.
+	started, announced := time.Now(), false
+	if !handled[home] && p.installedIn(p.home) {
+		p.others = append(p.others, p.home)
+	}
+	visited := 0
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if !p.searched {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !e.IsDir() || strings.HasPrefix(name, ".") || uninstallSearchSkip[name] {
+				continue
+			}
+			if visited++; visited > uninstallSearchLimit {
+				p.searched = false
+				return
+			}
+			if !announced && visited%1000 == 0 && time.Since(started) > 2*time.Second {
+				announced = true
+				fmt.Fprintln(os.Stderr, "Looking for other folders with AgentChute files...")
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			id, ok := identity(info)
+			if !ok || id.dev != home.dev {
+				continue
+			}
+			sub := filepath.Join(dir, name)
+			if !handled[id] && p.installedIn(sub) {
+				p.others = append(p.others, sub)
+			}
+			if depth < uninstallSearchDepth {
+				walk(sub, depth+1)
+			}
+		}
+	}
+	walk(p.home, 1)
+	sort.Strings(p.others)
+}
+
+// installedIn reports whether a folder has AgentChute files that
+// `agentchute remove` there would change. Kept mail alone does not count,
+// and neither does a lone copy of the spec file.
+func (p *uninstallPlan) installedIn(dir string) bool {
+	q := &uninstallPlan{now: p.now, home: p.home, resolvedHome: p.resolvedHome, projectOnly: true, parent: true, root: dir, checkout: dir, scopeHome: dir == p.home}
+	if !q.projectHere(dir) {
+		return false
+	}
+	q.project()
+	spec := filepath.Join(dir, "AGENTCHUTE.md")
+	for _, s := range append(q.steps, q.delayed...) {
+		if s.run != nil && s.path != spec {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *uninstallPlan) printOthers() {
+	if p.projectOnly {
+		return
+	}
+	scope := fmt.Sprintf("Searched your home folder %d levels deep, plus the folders of running agents.", uninstallSearchDepth)
+	if !p.searched {
+		scope = "The search of your home folder stopped early, so this list may be incomplete."
+	}
+	if len(p.others) == 0 {
+		fmt.Printf("No other folders with AgentChute files found. %s\n", scope)
+		return
+	}
+	fmt.Println("Warning: other folders still have AgentChute files, and this uninstall does not clean them")
+	for _, dir := range p.others {
+		if dir == p.home {
+			fmt.Println("  ~ (your home folder)")
+			continue
+		}
+		fmt.Printf("  %s\n", loop.OneLine(displayHomePath(dir), 4096))
+	}
+	fmt.Println("  Once the program is gone they can only be cleaned by hand. To clean one first, cancel and run agentchute remove there.")
+	fmt.Printf("  %s\n", scope)
+}
 
 // Name the parent folder on every line of its blockers.
 func (p *uninstallPlan) prefixed(err error) error {
@@ -482,7 +683,11 @@ func (p *uninstallPlan) blocked(err error) error {
 }
 
 func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
-	fmt.Println("Uninstall plan")
+	if p.oneFolder {
+		fmt.Println("Removal plan (this folder only, the program stays)")
+	} else {
+		fmt.Println("Uninstall plan")
+	}
 	if p.root != "" {
 		fmt.Printf("Project %s\n", loop.OneLine(displayHomePath(p.root), 4096))
 	} else if len(p.parents) > 0 {
@@ -492,9 +697,6 @@ func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
 	}
 	for _, q := range p.parents {
 		fmt.Printf("Parent folder %s also has AgentChute instructions. Agents in this folder read them too, so it will be cleaned as well.\n", q.name())
-	}
-	if !p.projectOnly {
-		fmt.Println("Projects without running agents are not listed. To clean other projects, run agentchute uninstall --project-only in each before removing the program.")
 	}
 	work, kept := p.printGroups("")
 	problems := len(p.problems)
@@ -507,6 +709,7 @@ func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
 		work, kept = work || w, kept || k
 		problems += len(q.problems)
 	}
+	p.printOthers()
 	if kept {
 		switch {
 		case dry:

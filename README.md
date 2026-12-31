@@ -55,9 +55,11 @@ Give the coordinator the example request above. Check your setup with `agentchut
 
 From a regular terminal outside an `ac serve` agent pane, run `agentchute uninstall --dry-run` to preview what will stop, change or stay. Run `agentchute uninstall` to review the plan and confirm. **By default it stops running AgentChute agents across this machine**, including those in other projects. The plan lists each agent, project folder and process ID. Close any hub sessions, agents connected to a hub or other agents it cannot verify and try again.
 
-To stop agents and remove AgentChute files in only one project, run `agentchute uninstall --project-only` there. This leaves the program and user settings installed. Other projects keep their files even when their agents stop. To clean those projects too, run `--project-only` in each before removing the program. Projects without running agents may be missing from the plan.
+To take AgentChute out of one folder only, run `agentchute remove` there (the same as `agentchute uninstall --project-only`). It stops that folder's agents and removes its AgentChute files. The program, your user settings and every other folder stay as they are.
 
-If a parent folder of the project has its own AgentChute instructions, uninstall cleans that folder too, because agents in the project read them. The plan names the parent folder and lists its changes before asking. `--project-only` leaves parent folders alone and lists them.
+A machine uninstall does not clean other folders. Before asking, it lists every other folder under your home (four levels deep, plus the folders of running agents) that still has AgentChute files, because once the program is gone they can only be cleaned by hand. To clean one first, cancel and run `agentchute remove` there.
+
+If a parent folder of the project has its own AgentChute instructions, uninstall cleans that folder too, because agents in the project read them. The plan names the parent folder and lists its changes before asking. `agentchute remove` leaves parent folders alone and lists them.
 
 Uninstall removes the current project's hooks, enrollment blocks, installed `AGENTCHUTE.md` and empty mailboxes. Outside a project it skips project cleanup. A machine uninstall also removes managed `PATH` entries, the `ac` launcher and the `agentchute` binary. It keeps mail, unsent drafts, backups and local hub credentials. Add `--purge` to delete those too.
 
