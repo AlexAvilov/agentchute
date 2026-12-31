@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,15 +49,18 @@ func newUninstall(t *testing.T) *uninstallFixture {
 	t.Setenv("AGENTCHUTE_RUNNER_PID", "")
 	oldBin, oldRoots, oldPrompt := resolveUpdateTargetForTest, uninstallTempRoots, uninstallConfirm
 	oldProcs, oldParent, oldList := uninstallProcesses, parentPIDOf, listPoolAgentchuteProcesses
+	oldDir := uninstallProcessDir
 	oldAlive, oldCmd, oldSignal := setupProcessAlive, setupProcessCommandLine, setupSignalProcess
 	t.Cleanup(func() {
 		resolveUpdateTargetForTest, uninstallTempRoots, uninstallConfirm = oldBin, oldRoots, oldPrompt
 		uninstallProcesses, parentPIDOf, listPoolAgentchuteProcesses = oldProcs, oldParent, oldList
+		uninstallProcessDir = oldDir
 		setupProcessAlive, setupProcessCommandLine, setupSignalProcess = oldAlive, oldCmd, oldSignal
 	})
 	resolveUpdateTargetForTest = f.bin
 	uninstallTempRoots = func() []string { return []string{tmp} }
 	uninstallProcesses = func() (map[int]string, error) { return nil, nil }
+	uninstallProcessDir = func(int) string { return "" }
 	parentPIDOf = func(int) (int, error) { return 1, nil }
 	listPoolAgentchuteProcesses = func(*loop.Config) []cleanProcess { return nil }
 	setupProcessCommandLine = func(int) string { return "" }
@@ -371,7 +375,7 @@ func TestUninstallLiveSignals(t *testing.T) {
 			}
 			out, err := f.run(args...)
 			if scenario == "stop" || scenario == "poller" {
-				if !strings.Contains(out, "for test (.agentchute/loop/state/test)") {
+				if !strings.Contains(out, "test in "+f.root+" — PID 777777") {
 					t.Fatal(out)
 				}
 				if err != nil || alive || !strings.Contains(out, "777777") {
@@ -388,6 +392,321 @@ func TestUninstallLiveSignals(t *testing.T) {
 			}
 			mustExist(t, filepath.Join(f.root, "AGENTCHUTE.md"))
 			mustExist(t, f.bin)
+		})
+	}
+}
+
+func TestUninstallProcessDir(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("runner cwd discovery is supported on macOS and Linux")
+	}
+	t.Setenv("LC_ALL", "C")
+	dir := filepath.Join(t.TempDir(), "another Проект")
+	mustMkdir(t, dir)
+	withCwd(t, dir, func() {
+		if got := uninstallProcessDir(os.Getpid()); !setupPathsEquivalent(got, dir) {
+			t.Fatalf("working folder = %q, want %q", got, dir)
+		}
+	})
+}
+
+func (f *uninstallFixture) otherPool() (*loop.Config, map[int]string) {
+	t := f.t
+	root := filepath.Join(f.home, "other")
+	mustExampleRepo(t, root)
+	cfg := &loop.Config{ControlRepo: root, LoopDir: filepath.Join(root, ".agentchute", "loop")}
+	mustWrite(t, filepath.Join(root, "AGENTS.md"), mustRead(t, filepath.Join(f.root, "AGENTS.md")))
+	mustWrite(t, filepath.Join(root, ".claude", "settings.json"), mustRead(t, filepath.Join(f.root, ".claude", "settings.json")))
+	mustWrite(t, filepath.Join(cfg.AgentInboxDir("sam"), "mail.md"), []byte("keep"))
+	reg := &loop.Registration{AgentID: "sam", Vendor: "test", Host: localHostname(), LastSeen: time.Now(), ControlRepo: root}
+	if err := loop.WriteRegistration(cfg.AgentRegistrationPath("sam"), reg); err != nil {
+		t.Fatal(err)
+	}
+	procs := map[int]string{}
+	uninstallProcesses = func() (map[int]string, error) { return procs, nil }
+	setupProcessCommandLine = func(pid int) string { return procs[pid] }
+	setupProcessAlive = func(pid int) bool { return procs[pid] != "" }
+	mustMkdir(t, filepath.Join(root, "sub"))
+	uninstallProcessDir = func(int) string { return filepath.Join(root, "sub") }
+	return cfg, procs
+}
+
+func uninstallTestRunner(t *testing.T, cfg *loop.Config, id string, pid int, flags string) string {
+	t.Helper()
+	if err := loop.SaveRunnerState(cfg, loop.RunnerState{AgentID: id, Host: localHostname(), RunnerPID: pid}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(loop.ServeClaim{ID: id, Host: localHostname(), PID: pid, LastSeen: time.Now()})
+	mustWrite(t, filepath.Join(cfg.AgentStateDir(id), "serve.claim"), data)
+	return "/bin/agentchute serve --vendor test --as " + id + " " + flags + " -- cat --control-repo /ignored"
+}
+
+func TestUninstallOtherProjects(t *testing.T) {
+	for _, mode := range []string{"confirm", "decline", "project-only", "purge", "control-repo", "loop-dir", "pool", "relative", "pointer", "new runner"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newUninstall(t)
+			f.setup()
+			cfg, procs := f.otherPool()
+			flags := ""
+			switch mode {
+			case "control-repo", "pool":
+				flags = "--" + mode + "=" + cfg.ControlRepo
+			case "loop-dir":
+				flags = "--loop-dir " + cfg.LoopDir
+			case "relative":
+				flags = "--control-repo .. --loop-dir=.agentchute/loop"
+			case "pointer":
+				cwd := filepath.Join(f.home, "linked")
+				mustWrite(t, filepath.Join(cwd, loop.PointerFileName), []byte("../other\n"))
+				uninstallProcessDir = func(int) string { return cwd }
+			case "project-only":
+				uninstallProcesses = func() (map[int]string, error) { t.Fatal("scanned other projects"); return nil, nil }
+			}
+			if flags != "" && mode != "relative" {
+				uninstallProcessDir = func(int) string { t.Fatal("explicit pool should suffice"); return "" }
+			}
+			procs[771] = uninstallTestRunner(t, cfg, "sam", 771, flags)
+			if mode == "confirm" {
+				procs[772] = uninstallTestRunner(t, cfg, "lee", 772, "")
+			}
+			var later string
+			if mode == "new runner" {
+				later = uninstallTestRunner(t, cfg, "lee", 772, "")
+			}
+			args := []string{}
+			if mode == "purge" || mode == "project-only" {
+				args = append(args, "--"+mode)
+			}
+			before, other := uninstallTree(t, f.base), uninstallTree(t, cfg.ControlRepo)
+			preview := f.ok(append(args, "--dry-run")...)
+			assertUninstallTree(t, f.base, before)
+			if mode == "project-only" {
+				if strings.Contains(preview, "~/other") || strings.Contains(preview, "PID 771") {
+					t.Fatal(preview)
+				}
+				f.ok("--project-only", "--yes")
+				assertUninstallTree(t, cfg.ControlRepo, other)
+				mustExist(t, f.bin)
+				return
+			}
+			if !strings.Contains(preview, "Stop\n  agent sam in ~/other — PID 771") || strings.Contains(preview, "Cannot run now") ||
+				strings.Count(preview, "~/other — AgentChute files stay") != 1 || !strings.Contains(preview, "agentchute uninstall --project-only") ||
+				strings.Contains(preview, "fresh local registration") {
+				t.Fatal(preview)
+			}
+			approved := false
+			setupSignalProcess = func(pid int, sig os.Signal) error {
+				if !approved || sig != syscall.SIGTERM || procs[pid] == "" {
+					t.Fatalf("unexpected signal %d %v", pid, sig)
+				}
+				mustExist(t, f.bin)
+				delete(procs, pid)
+				return nil
+			}
+			switch mode {
+			case "confirm", "decline", "new runner", "purge":
+				uninstallConfirm = func(question string) (bool, error) {
+					want := "Stop 1 running agent and apply this uninstall plan? [y/N]"
+					if mode == "confirm" {
+						want = "Stop 2 running agents and apply this uninstall plan? [y/N]"
+					}
+					if mode == "purge" {
+						want = "Stop 1 running agent and apply this uninstall plan, permanently deleting the listed mail, keys and backups? [y/N]"
+					}
+					if !strings.Contains(question, want) {
+						t.Fatal(question)
+					}
+					if mode == "new runner" {
+						procs[772] = later
+					}
+					answer := "yes\n"
+					if mode == "decline" {
+						answer = "\n"
+					}
+					approved, _ = promptConfirm(strings.NewReader(answer), os.Stdout, question)
+					return approved, nil
+				}
+			default:
+				args = append(args, "--yes")
+				approved = true
+			}
+			out, err := f.run(args...)
+			if mode == "new runner" {
+				if err == nil || !strings.Contains(out, "PID 772") || !strings.Contains(err.Error(), "Nothing changed") {
+					t.Fatal(out, err)
+				}
+				assertUninstallTree(t, f.base, before)
+				return
+			}
+			if err != nil {
+				t.Fatal(out, err)
+			}
+			if mode == "decline" {
+				if !strings.Contains(out, "Cancelled") {
+					t.Fatal(out)
+				}
+				assertUninstallTree(t, f.base, before)
+				return
+			}
+			if mode == "confirm" && (!strings.Contains(out, "agent lee in ~/other — PID 772") || strings.Count(out, "[y/N]") != 1 ||
+				strings.Index(out, "[y/N]") < strings.Index(out, "Left alone\n")) {
+				t.Fatal(out)
+			}
+			if len(procs) != 0 {
+				t.Fatal("runner still active", out)
+			}
+			assertUninstallTree(t, cfg.ControlRepo, other)
+			mustNotExist(t, f.bin)
+		})
+	}
+}
+
+func TestUninstallOtherBlockerOnce(t *testing.T) {
+	for _, mode := range []string{"missing pool", "no cwd", "relative without cwd", "no claim", "wrong pid", "wrong agent", "foreign host", "stale", "hub session", "ssh pointer"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newUninstall(t)
+			f.setup()
+			cfg, procs := f.otherPool()
+			procs[771] = uninstallTestRunner(t, cfg, "sam", 771, "")
+			claim := loop.ServeClaim{ID: "sam", Host: localHostname(), PID: 771, LastSeen: time.Now()}
+			switch mode {
+			case "missing pool":
+				uninstallProcessDir = func(int) string { return f.home }
+			case "no cwd":
+				uninstallProcessDir = func(int) string { return "" }
+			case "relative without cwd":
+				uninstallProcessDir = func(int) string { return "" }
+				procs[771] = "agentchute serve --as sam --control-repo .. --loop-dir " + cfg.LoopDir + " -- cat"
+			case "no claim":
+				if err := os.Remove(filepath.Join(cfg.AgentStateDir("sam"), "serve.claim")); err != nil {
+					t.Fatal(err)
+				}
+			case "hub session":
+				procs[771] = "agentchute hub session --pool " + cfg.ControlRepo
+			case "ssh pointer":
+				remote, err := loop.ParseRemoteURL("ssh://test@offline.invalid/pool")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, filepath.Join(cfg.ControlRepo, loop.PointerFileName), []byte(remote.URL+"\n"))
+				if err := hubclient.WriteHubConfig(remote.HubID, &hubclient.HubConfig{URL: remote.URL, JoinedAs: []string{"sam"}}); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				switch mode {
+				case "wrong pid":
+					claim.PID++
+				case "wrong agent":
+					procs[771] = "agentchute serve --as=someone-else -- cat"
+				case "foreign host":
+					claim.Host = "another-host"
+				case "stale":
+					claim.LastSeen = time.Now().Add(-time.Hour)
+				}
+				data, _ := json.Marshal(claim)
+				mustWrite(t, filepath.Join(cfg.AgentStateDir("sam"), "serve.claim"), data)
+			}
+			before := uninstallTree(t, f.base)
+			out, stderr, _ := captureStdoutStderr(t, func() error {
+				assets := Assets{version, embeddedSpecContent, enrollmentWrapperTemplate, enrollmentAgentsTemplate, hooksFS}
+				if code := Main(assets, []string{"uninstall", "--control-repo", f.root}); code != 1 {
+					t.Errorf("exit %d", code)
+				}
+				return nil
+			})
+			reason := assertUninstallBlocker(t, out)
+			if strings.Count(out+stderr, "PID 771") != 1 || stderr != "agentchute uninstall: cannot run now. Nothing changed.\n" {
+				t.Fatal(out, stderr)
+			}
+			if mode == "hub session" {
+				if !strings.Contains(reason, "hub session (PID 771)") {
+					t.Fatal(reason)
+				}
+			} else if !strings.Contains(reason, "Close that agent") || !strings.Contains(reason, setupCommandFlagValue(procs[771], "--as")) ||
+				mode != "missing pool" && mode != "no cwd" && mode != "relative without cwd" && !strings.Contains(reason, "~/other") {
+				t.Fatal(reason)
+			}
+			assertUninstallTree(t, f.base, before)
+		})
+	}
+}
+
+func TestUninstallOtherPoolOnlyChecksObservedRunner(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	cfg, procs := f.otherPool()
+	procs[771] = uninstallTestRunner(t, cfg, "sam", 771, "")
+	reg := &loop.Registration{AgentID: "remote", Vendor: "test", Host: "other-host", LastSeen: time.Now(), ControlRepo: cfg.ControlRepo}
+	if err := loop.WriteRegistration(cfg.AgentRegistrationPath("remote"), reg); err != nil {
+		t.Fatal(err)
+	}
+	stale, _ := json.Marshal(loop.ServeClaim{ID: "old", Host: localHostname(), PID: 773, LastSeen: time.Now().Add(-time.Hour)})
+	mustWrite(t, filepath.Join(cfg.AgentStateDir("old"), "serve.claim"), stale)
+	if err := os.Symlink(cfg.AgentStateDir("old"), cfg.AgentStateDir("alias")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.AgentStateDir("sam"), "poller.json"), []byte(`{"pid":774}`))
+	setupProcessAlive = func(pid int) bool { return pid == 774 || procs[pid] != "" }
+	setupSignalProcess = func(pid int, sig os.Signal) error {
+		if pid != 771 || sig != syscall.SIGTERM {
+			t.Fatalf("unexpected signal %d %v", pid, sig)
+		}
+		delete(procs, pid)
+		return nil
+	}
+	other := uninstallTree(t, cfg.ControlRepo)
+	out := f.ok("--yes")
+	_, actions, _ := strings.Cut(out, "\nRemove\n")
+	actions, _, _ = strings.Cut(actions, "\nLeft alone\n")
+	if actions == "" || strings.Contains(actions, "~/other") || strings.Contains(actions, cfg.ControlRepo) || len(procs) != 0 {
+		t.Fatal(out)
+	}
+	assertUninstallTree(t, cfg.ControlRepo, other)
+}
+
+func TestUninstallProvesEachStop(t *testing.T) {
+	for _, mode := range []string{"gone", "changed command", "replaced lease", "signal failed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newUninstall(t)
+			f.setup()
+			cfg, procs := f.otherPool()
+			procs[771] = uninstallTestRunner(t, cfg, "sam", 771, "")
+			procs[772] = uninstallTestRunner(t, cfg, "lee", 772, "")
+			before := uninstallTree(t, f.base)
+			setupSignalProcess = func(pid int, sig os.Signal) error {
+				if pid == 772 && mode == "signal failed" && procs[771] == "" {
+					return syscall.EPERM
+				}
+				if pid != 771 || sig != syscall.SIGTERM {
+					t.Fatalf("unexpected signal %d %v", pid, sig)
+				}
+				delete(procs, pid)
+				switch mode {
+				case "gone":
+					delete(procs, 772)
+				case "changed command":
+					procs[772] = "sh unrelated"
+				case "replaced lease":
+					next, _ := json.Marshal(loop.ServeClaim{ID: "lee", Host: localHostname(), PID: 772, LastSeen: time.Now(), ServeToken: "new"})
+					mustWrite(t, filepath.Join(cfg.AgentStateDir("lee"), "serve.claim"), next)
+					before = uninstallTree(t, f.base)
+				}
+				return nil
+			}
+			out, err := f.run("--yes")
+			if mode == "gone" {
+				if err != nil || !strings.Contains(out, "Stopped agent lee") {
+					t.Fatal(out, err)
+				}
+				mustNotExist(t, f.bin)
+				return
+			}
+			if err == nil || !strings.Contains(out, "Stopped agent sam") || !strings.Contains(err.Error(), "could not stop agent lee") ||
+				!strings.Contains(err.Error(), "No files changed") || !strings.Contains(err.Error(), "retry with agentchute uninstall --control-repo") ||
+				strings.Contains(out+err.Error(), "Nothing changed") {
+				t.Fatal(out, err)
+			}
+			assertUninstallTree(t, f.base, before)
 		})
 	}
 }
