@@ -57,6 +57,8 @@ From a regular terminal outside an `ac serve` agent pane, run `agentchute uninst
 
 To stop agents and remove AgentChute files in only one project, run `agentchute uninstall --project-only` there. This leaves the program and user settings installed. Other projects keep their files even when their agents stop. To clean those projects too, run `--project-only` in each before removing the program. Projects without running agents may be missing from the plan.
 
+If a parent folder of the project has its own AgentChute instructions, uninstall cleans that folder too, because agents in the project read them. The plan names the parent folder and lists its changes before asking. `--project-only` leaves parent folders alone and lists them.
+
 Uninstall removes the current project's hooks, enrollment blocks, installed `AGENTCHUTE.md` and empty mailboxes. Outside a project it skips project cleanup. A machine uninstall also removes managed `PATH` entries, the `ac` launcher and the `agentchute` binary. It keeps mail, unsent drafts, backups and local hub credentials. Add `--purge` to delete those too.
 
 Review the plan before confirming. It lists what stays, including unrelated rules and any backup holding your only copy of earlier hooks. On a hub client, the plan prints the `agentchute hub authorize --revoke` command to run on the hub. If tracked project files change, commit those changes in Git.

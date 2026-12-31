@@ -67,7 +67,8 @@ func (p *uninstallPlan) project() {
 	if !p.scopeHome || p.projectOnly {
 		p.emptyDir(root, base)
 	}
-	if raw := strings.TrimSpace(os.Getenv("AGENTCHUTE_LOOP_DIR")); raw != "" {
+	// The shell's override names a loop of the project, never of a parent folder.
+	if raw := strings.TrimSpace(os.Getenv("AGENTCHUTE_LOOP_DIR")); raw != "" && !p.parent {
 		custom := raw
 		if !filepath.IsAbs(custom) {
 			custom = filepath.Join(root, custom)
@@ -244,7 +245,11 @@ func (p *uninstallPlan) hubKeys(ld string) {
 		return
 	}
 	p.revokeFailed = true
-	p.action("Edit", p.home, path, "revoke this pool's keys for "+strings.Join(agents, ", "), info, func() error {
+	which := "this pool's keys"
+	if p.parent {
+		which = "the keys of the pool in " + p.name()
+	}
+	p.action("Edit", p.home, path, "revoke "+which+" for "+strings.Join(agents, ", "), info, func() error {
 		if _, err := uninstallStat(p.root, identity); err != nil {
 			return err
 		}
