@@ -208,6 +208,7 @@ func TestGuardDenyListMatchingTable(t *testing.T) {
 			{"path update", "Bash bin/agentchute update", true},
 			{"path setup", "Bash bin/agentchute setup", true},
 			{"path uninstall", "Bash bin/agentchute uninstall --purge", true},
+			{"path remove", "Bash bin/agentchute remove --purge", true},
 			{"path send piped", "Bash bin/agentchute send --to coord --body done | cat", true},
 			{"path send with substitution", `Bash bin/agentchute send --to coord --body "$(printf done)"`, true},
 			// Kept: curl/wget can move an arbitrary payload off the command
@@ -237,6 +238,7 @@ func TestGuardDenyListMatchingTable(t *testing.T) {
 			{"agentchute update", "agentchute update", true},
 			{"agentchute setup", "agentchute setup --yes", true},
 			{"uninstall", "ac uninstall --yes", true},
+			{"remove", "ac remove --yes", true},
 			// #174: `clean --owed` is ALLOWED under the latch, and the deadlock
 			// it fixes is why. `check` arms the latch and prints, in the same
 			// breath, "prune with: agentchute clean --owed" — a command that was

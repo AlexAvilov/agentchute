@@ -33,6 +33,7 @@ func init() {
 		"serve":        cmdServe,
 		"setup":        cmdSetup,
 		"uninstall":    cmdUninstall,
+		"remove":       cmdRemove,
 		"update":       cmdUpdate,
 		"self-check":   cmdSelfCheck,
 		"identity":     cmdIdentity,
