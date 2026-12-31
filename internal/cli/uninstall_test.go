@@ -49,18 +49,21 @@ func newUninstall(t *testing.T) *uninstallFixture {
 	t.Setenv("AGENTCHUTE_RUNNER_PID", "")
 	oldBin, oldRoots, oldPrompt := resolveUpdateTargetForTest, uninstallTempRoots, uninstallConfirm
 	oldProcs, oldParent, oldList := uninstallProcesses, parentPIDOf, listPoolAgentchuteProcesses
-	oldDir := uninstallProcessDir
+	oldDir, oldStart, oldCeiling := uninstallProcessDir, uninstallProcessStart, uninstallParentCeiling
 	oldAlive, oldCmd, oldSignal := setupProcessAlive, setupProcessCommandLine, setupSignalProcess
 	t.Cleanup(func() {
 		resolveUpdateTargetForTest, uninstallTempRoots, uninstallConfirm = oldBin, oldRoots, oldPrompt
 		uninstallProcesses, parentPIDOf, listPoolAgentchuteProcesses = oldProcs, oldParent, oldList
-		uninstallProcessDir = oldDir
+		uninstallProcessDir, uninstallProcessStart, uninstallParentCeiling = oldDir, oldStart, oldCeiling
 		setupProcessAlive, setupProcessCommandLine, setupSignalProcess = oldAlive, oldCmd, oldSignal
 	})
 	resolveUpdateTargetForTest = f.bin
 	uninstallTempRoots = func() []string { return []string{tmp} }
 	uninstallProcesses = func() (map[int]string, error) { return nil, nil }
 	uninstallProcessDir = func(int) string { return "" }
+	uninstallProcessStart = func(int) (time.Time, bool) { return time.Time{}, false }
+	// Never look for parent folders above this test's own temporary folder.
+	uninstallParentCeiling = filepath.Dir(base)
 	parentPIDOf = func(int) (int, error) { return 1, nil }
 	listPoolAgentchuteProcesses = func(*loop.Config) []cleanProcess { return nil }
 	setupProcessCommandLine = func(int) string { return "" }
@@ -1358,11 +1361,13 @@ func TestUninstallNestedRetryAndIgnore(t *testing.T) {
 	if out := f.ok("--project-only", "--yes"); !strings.Contains(out, "Nothing left") {
 		t.Fatal(out)
 	}
-	if out := f.ok("--yes"); !strings.Contains(out, "No project found") {
+	// The enclosing pool is a parent folder: named in the plan, then cleaned.
+	out = f.ok("--yes")
+	if !strings.Contains(out, "No AgentChute files found in ") || !strings.Contains(out, "Parent folder "+displayHomePath(f.base)+" (cleaned too)") {
 		t.Fatal(out)
 	}
 	mustNotExist(t, f.bin)
-	mustExist(t, filepath.Join(f.base, ".agentchute", "loop"))
+	mustNotExist(t, filepath.Join(f.base, ".agentchute"))
 }
 
 func TestUninstallLinkedBackups(t *testing.T) {
@@ -1526,4 +1531,376 @@ func TestUninstallLinkedFileUnderPool(t *testing.T) {
 		}
 		mustExist(t, f.bin)
 	})
+}
+
+// parent installs AgentChute in the folder that encloses the test project.
+func (f *uninstallFixture) parent() *loop.Config {
+	f.t.Helper()
+	_, _, err := captureStdoutStderr(f.t, func() error {
+		return cmdSetup([]string{"--control-repo", f.base, "--yes", "--wake", "runner", "--wrappers", strings.Join(setupWrapperNames(), ","), "--profile", filepath.Join(f.home, ".zshrc")})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return &loop.Config{ControlRepo: f.base, LoopDir: filepath.Join(f.base, ".agentchute", "loop")}
+}
+
+func TestUninstallParentFolder(t *testing.T) {
+	marker := "<!-- agentchute-enrollment"
+	cleaned := func(path string) bool {
+		data, err := os.ReadFile(path)
+		return os.IsNotExist(err) || err == nil && !strings.Contains(string(data), marker)
+	}
+	for _, mode := range []string{"dry run", "project-only", "confirm", "decline", "purge", "runner"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newUninstall(t)
+			f.setup()
+			cfg := f.parent()
+			name := displayHomePath(f.base)
+			mail := filepath.Join(cfg.LoopDir, "archive", "sam", "mail.md")
+			mustWrite(t, mail, []byte("keep"))
+			notes := filepath.Join(f.base, "AGENTS.md")
+			mustWrite(t, notes, append(mustRead(t, notes), []byte("\nmy own notes\n")...))
+			before := uninstallTree(t, f.base)
+			announce := "Parent folder " + name + " also has AgentChute instructions. Agents in this folder read them too, so it will be cleaned as well.\n"
+			block := "Parent folder " + name + " (cleaned too)\n  Remove\n"
+			switch mode {
+			case "dry run":
+				out := f.ok("--dry-run")
+				if !strings.Contains(out, announce) || !strings.Contains(out, block) || !strings.Contains(out, "    "+notes+" — remove AgentChute enrollment block") {
+					t.Fatal(out)
+				}
+				assertUninstallTree(t, f.base, before)
+			case "project-only":
+				out := f.ok("--project-only", "--yes")
+				if strings.Contains(out, "cleaned") || !strings.Contains(out, "  "+name+" — parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute uninstall --project-only there") {
+					t.Fatal(out)
+				}
+				if !strings.Contains(string(mustRead(t, notes)), marker) {
+					t.Fatal("parent folder was edited")
+				}
+				mustExist(t, filepath.Join(cfg.LoopDir, "state"))
+				mustExist(t, f.bin)
+				if !cleaned(filepath.Join(f.root, "AGENTS.md")) {
+					t.Fatal("project was not cleaned")
+				}
+			case "decline":
+				uninstallConfirm = func(string) (bool, error) { return false, nil }
+				f.ok()
+				assertUninstallTree(t, f.base, before)
+			case "confirm", "purge":
+				var asked string
+				uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
+				want := "Parent folder " + name + " will be cleaned too. No running agents to stop. Apply this uninstall plan? [y/N] "
+				args := []string{}
+				if mode == "purge" {
+					args = []string{"--purge"}
+					want = "Parent folder " + name + " will be cleaned too. No running agents to stop. Apply this uninstall plan, permanently deleting the listed mail, keys and backups? [y/N] "
+				}
+				out := f.ok(args...)
+				if asked != want {
+					t.Fatalf("asked %q", asked)
+				}
+				if !strings.Contains(out, announce) || !strings.Contains(out, block) || !strings.Contains(out, "Uninstall complete.") {
+					t.Fatal(out)
+				}
+				if got := string(mustRead(t, notes)); strings.Contains(got, marker) || !strings.Contains(got, "my own notes") {
+					t.Fatalf("parent AGENTS.md: %q", got)
+				}
+				for _, gone := range []string{"AGENTCHUTE.md", "CLAUDE.md", ".codex/hooks.json", ".agentchute/loop/state"} {
+					if _, err := os.Lstat(filepath.Join(f.base, gone)); !os.IsNotExist(err) {
+						t.Errorf("parent still has %s", gone)
+					}
+				}
+				if _, err := os.Lstat(f.bin); !os.IsNotExist(err) {
+					t.Error("program stays")
+				}
+				if !cleaned(filepath.Join(f.root, "AGENTS.md")) {
+					t.Error("project was not cleaned")
+				}
+				_, err := os.Lstat(mail)
+				if mode == "purge" && !os.IsNotExist(err) {
+					t.Error("purge kept the parent folder's mail")
+				}
+				if mode == "confirm" && (err != nil || !strings.Contains(out, "Kept "+filepath.Dir(mail)+". Delete by hand when no longer needed.")) {
+					t.Fatal(err, out)
+				}
+			case "runner":
+				procs := map[int]string{771: uninstallTestRunner(t, cfg, "sam", 771, "")}
+				uninstallProcesses = func() (map[int]string, error) { return procs, nil }
+				uninstallProcessDir = func(int) string { return f.base }
+				setupProcessCommandLine = func(pid int) string { return procs[pid] }
+				setupProcessAlive = func(pid int) bool { return procs[pid] != "" }
+				signals := 0
+				setupSignalProcess = func(pid int, sig os.Signal) error {
+					if pid != 771 || sig != syscall.SIGTERM {
+						t.Fatalf("wrong signal %d %v", pid, sig)
+					}
+					signals++
+					delete(procs, pid)
+					return nil
+				}
+				var asked string
+				uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
+				out := f.ok()
+				if signals != 1 || strings.Count(out, "  agent sam in ") != 1 || strings.Count(out, "Stopped agent sam in ") != 1 || strings.Contains(out, "AgentChute files stay") {
+					t.Fatal(signals, out)
+				}
+				if asked != "Parent folder "+name+" will be cleaned too. Stop 1 running agent and apply this uninstall plan? [y/N] " {
+					t.Fatalf("asked %q", asked)
+				}
+				if strings.Contains(string(mustRead(t, notes)), marker) {
+					t.Fatal("parent folder was not cleaned")
+				}
+			}
+		})
+	}
+}
+
+// A parent folder's blocker stops everything before any file changes.
+func TestUninstallParentFolderBlocker(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	cfg := f.parent()
+	reg := &loop.Registration{AgentID: "far", Vendor: "test", Host: "another-host.invalid", LastSeen: time.Now(), ControlRepo: f.base}
+	if err := loop.WriteRegistration(cfg.AgentRegistrationPath("far"), reg); err != nil {
+		t.Fatal(err)
+	}
+	before := uninstallTree(t, f.base)
+	out, err := f.run("--yes")
+	reason := assertUninstallBlocker(t, out)
+	if err == nil || !strings.Contains(reason, "parent folder "+displayHomePath(f.base)+": active registration for \"far\" on another host") {
+		t.Fatal(err, out)
+	}
+	assertUninstallTree(t, f.base, before)
+}
+
+// After a reboot an old runner record can name a PID that another program
+// now holds. That record must not block the uninstall for good.
+func TestUninstallReusedRunnerPID(t *testing.T) {
+	for _, mode := range []string{"reused", "serve", "unreadable", "fresh lease", "spaced path", "renamed", "old process", "no start time"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newUninstall(t)
+			f.setup()
+			cfg := &loop.Config{ControlRepo: f.root, LoopDir: f.ld}
+			const pid = 350
+			if err := loop.SaveRunnerState(cfg, loop.RunnerState{AgentID: "gem", Host: localHostname(), RunnerPID: pid}); err != nil {
+				t.Fatal(err)
+			}
+			cmd := "/usr/libexec/UserEventAgent (System)"
+			uninstallProcessStart = func(int) (time.Time, bool) { return time.Now().Add(time.Hour), true }
+			switch mode {
+			case "serve":
+				cmd = "/bin/agentchute serve --vendor test --as gem -- cat"
+			case "spaced path":
+				cmd = "/Users/Jo Smith/.local/bin/agentchute serve --vendor test --as gem -- cat"
+			case "renamed":
+				cmd = "/opt/tools/agentchute-1.9.1 serve --vendor test --as gem -- cat"
+			case "old process":
+				uninstallProcessStart = func(int) (time.Time, bool) { return time.Now().Add(-time.Hour), true }
+			case "no start time":
+				uninstallProcessStart = func(int) (time.Time, bool) { return time.Time{}, false }
+			case "unreadable":
+				cmd = ""
+			case "fresh lease":
+				data, _ := json.Marshal(loop.ServeClaim{ID: "gem", Host: localHostname(), PID: pid, LastSeen: time.Now()})
+				mustWrite(t, filepath.Join(cfg.AgentStateDir("gem"), "serve.claim"), data)
+			}
+			setupProcessAlive = func(id int) bool { return id == pid }
+			setupProcessCommandLine = func(id int) string {
+				if id == pid {
+					return cmd
+				}
+				return ""
+			}
+			out, err := f.run("--project-only", "--yes")
+			if mode == "reused" {
+				if err != nil || !strings.Contains(out, "Uninstall complete.") {
+					t.Fatal(err, out)
+				}
+				if _, err := os.Lstat(filepath.Join(f.ld, "state")); !os.IsNotExist(err) {
+					t.Fatal("state stays")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(assertUninstallBlocker(t, out), "cannot safely stop runner PID 350") {
+				t.Fatal(err, out)
+			}
+		})
+	}
+}
+
+// A failed parent folder must still be found by the printed retry command.
+func TestUninstallParentRetry(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.parent()
+	notes := filepath.Join(f.base, "AGENTS.md")
+	if err := os.Chmod(notes, 0444); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.run("--yes")
+	if err == nil || !strings.Contains(err.Error(), "retry with agentchute uninstall --control-repo "+shellQuote(f.root)+"\n") {
+		t.Fatal(err)
+	}
+	mustExist(t, f.bin)
+	out, err := f.run("--yes") // the printed retry command, nothing fixed
+	if err == nil || !strings.Contains(out, "No AgentChute files found in ") || !strings.Contains(out, "Parent folder "+displayHomePath(f.base)+" (cleaned too)") {
+		t.Fatal(err, out)
+	}
+	mustExist(t, f.bin)
+	if !strings.Contains(string(mustRead(t, notes)), "agentchute-enrollment") {
+		t.Fatal("read-only file was edited")
+	}
+	if err := os.Chmod(notes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	out = f.ok("--yes")
+	if _, err := os.Lstat(f.bin); !os.IsNotExist(err) || !strings.Contains(out, "Uninstall complete.") {
+		t.Fatal(err, out)
+	}
+	if _, err := os.Lstat(notes); !os.IsNotExist(err) {
+		t.Fatal("parent folder was not cleaned")
+	}
+}
+
+// A parent folder with nothing of AgentChute's to change is reported, not
+// announced as cleaned.
+func TestUninstallParentWithNothingToClean(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	spec := filepath.Join(f.base, "AGENTCHUTE.md")
+	mustWrite(t, spec, []byte("my own file with this name\n"))
+	var asked string
+	uninstallConfirm = func(q string) (bool, error) { asked = q; return true, nil }
+	out := f.ok()
+	if strings.Contains(out, "cleaned") || strings.Contains(asked, "Parent folder") || !strings.Contains(out, spec+" — missing AgentChute spec heading or marker") {
+		t.Fatal(asked, out)
+	}
+	if got := string(mustRead(t, spec)); got != "my own file with this name\n" {
+		t.Fatal(got)
+	}
+}
+
+// A live runner with an expired lease must never pass for a reused PID.
+func TestUninstallLiveRunnerNeverLooksReused(t *testing.T) {
+	for _, cmd := range []string{"/Users/Jo Smith/.local/bin/agentchute serve --vendor test --as gem -- cat", "/opt/tools/agentchute-1.9.1 serve --vendor test --as gem -- cat"} {
+		f := newUninstall(t)
+		f.setup()
+		cfg := &loop.Config{ControlRepo: f.root, LoopDir: f.ld}
+		const pid = 350
+		if err := loop.SaveRunnerState(cfg, loop.RunnerState{AgentID: "gem", Host: localHostname(), RunnerPID: pid}); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(loop.ServeClaim{ID: "gem", Host: localHostname(), PID: pid, LastSeen: time.Now().Add(-time.Minute)})
+		mustWrite(t, filepath.Join(cfg.AgentStateDir("gem"), "serve.claim"), data)
+		setupProcessAlive = func(id int) bool { return id == pid }
+		setupProcessCommandLine = func(id int) string {
+			if id == pid {
+				return cmd
+			}
+			return ""
+		}
+		if _, err := f.run("--project-only", "--yes"); err == nil {
+			t.Errorf("pool deleted under live runner %q", cmd)
+		}
+	}
+}
+
+// Above a link the typed path no longer names the real parent folders.
+func TestUninstallParentLinks(t *testing.T) {
+	f := newUninstall(t)
+	mustWrite(t, f.bin, []byte("test program"))
+	real, outer := filepath.Join(f.base, "real"), filepath.Join(f.base, "outer")
+	for _, dir := range []string{filepath.Join(real, "team", "proj"), filepath.Join(real, "team"), outer} {
+		mustMkdir(t, dir)
+		if _, _, err := captureStdoutStderr(t, func() error {
+			return cmdSetup([]string{"--control-repo", dir, "--yes", "--wake", "runner", "--wrappers", strings.Join(setupWrapperNames(), ","), "--profile", filepath.Join(f.home, ".zshrc")})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(real, filepath.Join(outer, "link")); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := captureStdoutStderr(t, func() error {
+		return cmdUninstall([]string{"--control-repo", filepath.Join(outer, "link", "team", "proj"), "--dry-run"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "Parent folder "+filepath.Join(outer, "link", "team")+" (cleaned too)") {
+		t.Error("a parent reached through a link is cleaned")
+	}
+	if strings.Contains(out, "Parent folder "+outer+" (cleaned too)") {
+		t.Error("a folder above the link, not a real ancestor, is cleaned")
+	}
+}
+
+// The shell's loop override belongs to the project, not to a parent folder.
+func TestUninstallParentIgnoresLoopDirEnv(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.parent()
+	custom := filepath.Join(f.root, ".custom", "loop")
+	mustWrite(t, filepath.Join(custom, "state", "test", "runner.log"), []byte("x"))
+	t.Setenv("AGENTCHUTE_LOOP_DIR", custom)
+	out, err := f.run("--yes")
+	if strings.Contains(out, "    "+custom+" — pool files and directories") {
+		t.Error("the parent plan claims the project's own loop folder")
+	}
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+// Repeating the command as typed, without the printed --control-repo, must
+// still find a parent folder that failed the first time.
+func TestUninstallParentRetryTypedCommand(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.parent()
+	notes := filepath.Join(f.base, "AGENTS.md")
+	if err := os.Chmod(notes, 0444); err != nil {
+		t.Fatal(err)
+	}
+	run := func() (out string, err error) {
+		withCwd(t, f.root, func() {
+			out, _, err = captureStdoutStderr(t, func() error { return cmdUninstall([]string{"--yes"}) })
+		})
+		return
+	}
+	out, err := run()
+	if err == nil || !strings.Contains(err.Error(), "incomplete uninstall") {
+		t.Fatal(err, out)
+	}
+	t.Logf("first: %v", err)
+	mustExist(t, f.bin)
+	out, err = run()
+	t.Logf("second err=%v\n%s", err, out)
+	if _, gone := os.Lstat(f.bin); os.IsNotExist(gone) && strings.Contains(string(mustRead(t, notes)), "agentchute-enrollment") {
+		t.Fatalf("program removed and complete=%v while the parent folder is still enrolled", strings.Contains(out, "Uninstall complete."))
+	}
+}
+
+// A parent folder whose only AgentChute text sits behind an outside link is
+// a blocker, never dropped silently.
+func TestUninstallParentOnlyOutsideLink(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	shared := filepath.Join(t.TempDir(), "dotfiles", "CLAUDE.md")
+	mustWrite(t, shared, []byte("<!-- agentchute-enrollment v3 begin -->\nold instructions\n<!-- agentchute-enrollment v3 end -->\n"))
+	if err := os.Symlink(shared, filepath.Join(f.base, "CLAUDE.md")); err != nil {
+		t.Fatal(err)
+	}
+	before := string(mustRead(t, shared))
+	out, err := f.run("--yes")
+	t.Logf("err=%v\n%s", err, out)
+	if string(mustRead(t, shared)) != before {
+		t.Fatal("file outside the folder was edited")
+	}
+	_, gone := os.Lstat(f.bin)
+	if os.IsNotExist(gone) && !strings.Contains(out, "CLAUDE.md links to") && !strings.Contains(out, filepath.Join(f.base, "CLAUDE.md")) {
+		t.Errorf("program removed; the linked parent CLAUDE.md with an AgentChute block is never mentioned")
+	}
 }

@@ -25,6 +25,10 @@ machine, including those in other projects. It removes this project's hooks,
 enrollment blocks and installed AGENTCHUTE.md, plus managed PATH entries,
 launchers and the program. Outside a project, it skips project cleanup.
 
+A parent folder that has its own AgentChute instructions is cleaned too,
+because agents in this project read them. The plan names it before asking.
+With --project-only, parent folders are only listed.
+
 Other projects keep their files. To clean them too, run
 agentchute uninstall --project-only in each before removing the program.
 Close any hub sessions or agents the plan cannot verify and try again.
@@ -66,6 +70,9 @@ type uninstallPlan struct {
 	ignoreKept              bool
 	retry                   string
 	checkout                string
+	// parent marks a plan for an enclosing folder. parents holds those plans.
+	parent  bool
+	parents []*uninstallPlan
 }
 
 var uninstallConfirm = func(question string) (bool, error) {
@@ -168,17 +175,40 @@ func cmdUninstall(args []string) error {
 		p.machine()
 	}
 	p.reportLeftovers(root)
+	// However the folder was found, so repeating the typed command after a
+	// parent folder failed finds that folder again.
+	p.parentFolders(root)
 	p.stops, err = p.live()
+	all := map[int]uninstallLane{}
+	otherProjects := map[string]bool{}
+	for _, q := range p.parents {
+		otherProjects[q.root] = true
+		var qerr error
+		q.stops, qerr = q.live()
+		err = errors.Join(err, q.prefixed(qerr), q.prefixed(q.hubBlockers()), q.prefixed(errors.Join(q.linkBlockers...)))
+		for pid, lane := range q.stops {
+			all[pid] = lane
+		}
+	}
+	for pid, lane := range p.stops {
+		all[pid] = lane
+	}
 	var pids []int
-	for pid := range p.stops {
+	for pid := range all {
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
-	otherProjects := map[string]bool{}
 	for _, pid := range pids {
-		lane := p.stops[pid]
+		lane := all[pid]
 		p.note("Stop", lane.description(), fmt.Sprintf("PID %d", pid))
-		if !p.projectOnly && !otherProjects[lane.project] && !setupPathsEquivalent(lane.project, p.root) {
+		if _, mine := p.stops[pid]; !mine || p.projectOnly || setupPathsEquivalent(lane.project, p.root) {
+			continue
+		}
+		cleaned := false
+		for dir := range otherProjects {
+			cleaned = cleaned || setupPathsEquivalent(lane.project, dir)
+		}
+		if !cleaned {
 			otherProjects[lane.project] = true
 			p.left(lane.project, "AgentChute files stay. To remove them, run agentchute uninstall --project-only there first")
 		}
@@ -192,8 +222,12 @@ func cmdUninstall(args []string) error {
 		return errUninstallBlocked
 	}
 	if !work {
-		if len(p.problems) > 0 {
-			return fmt.Errorf("nothing changed. Fix the errors below and retry with %s\n%w", p.retry, errors.Join(p.problems...))
+		problems := p.problems
+		for _, q := range p.parents {
+			problems = append(problems, q.problems...)
+		}
+		if len(problems) > 0 {
+			return fmt.Errorf("nothing changed. Fix the errors below and retry with %s\n%w", p.retry, errors.Join(problems...))
 		}
 		return nil
 	}
@@ -206,7 +240,7 @@ func cmdUninstall(args []string) error {
 			}
 			question += ", permanently deleting " + items
 		}
-		if n := len(p.stops); n > 0 {
+		if n := len(all); n > 0 {
 			noun := "agents"
 			if n == 1 {
 				noun = "agent"
@@ -214,6 +248,9 @@ func cmdUninstall(args []string) error {
 			question = fmt.Sprintf("Stop %d running %s and %s", n, noun, strings.ToLower(question))
 		} else {
 			question = "No running agents to stop. " + question
+		}
+		for i := len(p.parents) - 1; i >= 0; i-- {
+			question = fmt.Sprintf("Parent folder %s will be cleaned too. ", p.parents[i].name()) + question
 		}
 		ok, err := uninstallConfirm(question + "? [y/N] ")
 		if err != nil {
@@ -233,24 +270,50 @@ func cmdUninstall(args []string) error {
 			return p.blocked(fmt.Errorf("a new AgentChute process (PID %d) started during confirmation. Run uninstall again", pid))
 		}
 	}
+	extra := make([]map[int]uninstallLane, len(p.parents))
+	for i, q := range p.parents {
+		now, err := q.live()
+		if err != nil {
+			return p.blocked(q.prefixed(err))
+		}
+		extra[i] = map[int]uninstallLane{}
+		for pid, desc := range now {
+			if q.stops[pid] != desc {
+				return p.blocked(fmt.Errorf("a new AgentChute process (PID %d) started during confirmation. Run uninstall again", pid))
+			}
+			if _, ok := current[pid]; !ok {
+				extra[i][pid] = desc
+			}
+		}
+	}
 	release, err := p.lockHubs()
 	if err != nil {
 		return p.blocked(err)
 	}
 	defer release()
+	for _, q := range p.parents {
+		release, err := q.lockHubs()
+		if err != nil {
+			return p.blocked(q.prefixed(err))
+		}
+		defer release()
+	}
+	// Every stop comes before the first file change, in every folder.
 	if err := p.stop(current); err != nil {
 		return err
 	}
-	for i, s := range append(p.steps, p.delayed...) {
-		if i >= len(p.steps) && len(p.problems) > 0 {
-			break
-		}
-		if s.run != nil {
-			if err := s.run(); err != nil {
-				p.problems = append(p.problems, fmt.Errorf("%s: %w", s.path, err))
-			}
+	for i, q := range p.parents {
+		q.retry = p.retry
+		if err := q.stop(extra[i]); err != nil {
+			return err
 		}
 	}
+	// A parent folder that fails keeps the program installed for the retry.
+	for _, q := range p.parents {
+		q.runSteps()
+		p.problems = append(p.problems, q.problems...)
+	}
+	p.runSteps()
 	if len(p.problems) > 0 {
 		for _, restore := range p.restore {
 			if err := restore(); err != nil {
@@ -261,16 +324,21 @@ func cmdUninstall(args []string) error {
 	}
 	fmt.Println("Uninstall complete.")
 	kept := false
-	for _, step := range append(p.steps, p.delayed...) {
-		if step.group != "Keep" {
-			continue
+	for _, plan := range append([]*uninstallPlan{p}, p.parents...) {
+		for _, step := range append(plan.steps, plan.delayed...) {
+			if step.group != "Keep" {
+				continue
+			}
+			kept = true
+			item := plan.display(step.path)
+			if p.projectOnly {
+				fmt.Printf("Kept %s.\n", item)
+			} else {
+				fmt.Printf("Kept %s. Delete by hand when no longer needed.\n", item)
+			}
 		}
-		kept = true
-		item := p.display(step.path)
-		if p.projectOnly {
-			fmt.Printf("Kept %s.\n", item)
-		} else {
-			fmt.Printf("Kept %s. Delete by hand when no longer needed.\n", item)
+		if plan.ignoreKept && plan.parent {
+			fmt.Printf("Kept the AgentChute block in %s. Remove only that marked block when the retained files are gone.\n", plan.display(filepath.Join(plan.root, ".gitignore")))
 		}
 	}
 	if p.ignoreKept {
@@ -282,12 +350,89 @@ func cmdUninstall(args []string) error {
 	return nil
 }
 
+// Tests set this to keep the walk inside their own temporary folder.
+var uninstallParentCeiling string
+
+// Agents read instruction files from enclosing folders too. A full uninstall
+// therefore cleans each enclosing folder that has its own AgentChute files, by
+// the rules of --project-only there. Home is machine scope and is never one.
+// The walk starts at the checkout even when its own files are already gone,
+// so a retry after a failed parent folder still finds that folder.
+func (p *uninstallPlan) parentFolders(start string) {
+	var dirs []string
+	for dir := filepath.Dir(start); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if setupPathsEquivalent(dir, p.home) || uninstallParentCeiling != "" && setupPathsEquivalent(dir, uninstallParentCeiling) {
+			break
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return
+		}
+		if !info.IsDir() {
+			// Above a link the typed path no longer names the real ancestors.
+			p.left(dir, "link in the path above this folder. Parent folders were not checked")
+			return
+		}
+		dirs = append(dirs, dir)
+	}
+	for _, dir := range dirs {
+		q := &uninstallPlan{now: p.now, home: p.home, resolvedHome: p.resolvedHome, projectOnly: true, purge: p.purge, parent: true, root: dir, checkout: dir}
+		if !q.projectHere(dir) {
+			continue
+		}
+		if p.projectOnly {
+			p.left(dir, "parent folder with AgentChute instructions that agents in this folder still read. To clean it, run agentchute uninstall --project-only there")
+			continue
+		}
+		q.tracked = uninstallTracked(dir)
+		q.project()
+		q.reportLeftovers(dir)
+		work := len(q.problems) > 0 || len(q.linkBlockers) > 0
+		for _, s := range append(q.steps, q.delayed...) {
+			work = work || s.run != nil
+		}
+		if !work {
+			// Nothing of AgentChute's would change there. Report, do not announce.
+			p.steps = append(p.steps, q.steps...)
+			continue
+		}
+		p.parents = append(p.parents, q)
+	}
+}
+
+func (p *uninstallPlan) name() string { return loop.OneLine(displayHomePath(p.root), 4096) }
+
+// Name the parent folder on every line of its blockers.
+func (p *uninstallPlan) prefixed(err error) error {
+	if err == nil {
+		return nil
+	}
+	var lines []error
+	for _, line := range strings.Split(err.Error(), "\n") {
+		lines = append(lines, fmt.Errorf("parent folder %s: %s", p.name(), line))
+	}
+	return errors.Join(lines...)
+}
+
+func (p *uninstallPlan) runSteps() {
+	for i, s := range append(p.steps, p.delayed...) {
+		if i >= len(p.steps) && len(p.problems) > 0 {
+			break
+		}
+		if s.run != nil {
+			if err := s.run(); err != nil {
+				p.problems = append(p.problems, fmt.Errorf("%s: %w", s.path, err))
+			}
+		}
+	}
+}
+
 func (p *uninstallPlan) note(group, path, reason string) {
 	p.steps = append(p.steps, uninstallStep{group, path, reason, nil})
 }
 func (p *uninstallPlan) left(path, reason string) { p.note("Left alone", path, reason) }
 func (p *uninstallPlan) keep(path, reason string) {
-	if p.projectOnly {
+	if p.projectOnly && !p.parent {
 		reason += " (removed by --purge)"
 	}
 	p.note("Keep", path, reason)
@@ -303,7 +448,7 @@ func (p *uninstallPlan) display(path string) string {
 	if !filepath.IsAbs(path) {
 		return loop.OneLine(path, 4096)
 	}
-	if p.root != "" && pathUnderRoot(path, p.root) {
+	if p.root != "" && !p.parent && pathUnderRoot(path, p.root) {
 		if rel, err := filepath.Rel(p.root, path); err == nil {
 			return loop.OneLine(rel, 4096)
 		}
@@ -320,7 +465,7 @@ func (p *uninstallPlan) display(path string) string {
 
 func (p *uninstallPlan) displayError(err error) string {
 	text := err.Error()
-	if p.root != "" {
+	if p.root != "" && !p.parent {
 		text = strings.ReplaceAll(text, p.root+"/", "")
 	}
 	return strings.ReplaceAll(text, p.home+"/", "~/")
@@ -340,36 +485,27 @@ func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
 	fmt.Println("Uninstall plan")
 	if p.root != "" {
 		fmt.Printf("Project %s\n", loop.OneLine(displayHomePath(p.root), 4096))
+	} else if len(p.parents) > 0 {
+		fmt.Printf("No AgentChute files found in %s itself.\n", p.display(p.checkout))
 	} else if !p.projectOnly {
 		fmt.Printf("No project found in %s. Only running agents, machine settings and software are in scope.\n", p.display(p.checkout))
+	}
+	for _, q := range p.parents {
+		fmt.Printf("Parent folder %s also has AgentChute instructions. Agents in this folder read them too, so it will be cleaned as well.\n", q.name())
 	}
 	if !p.projectOnly {
 		fmt.Println("Projects without running agents are not listed. To clean other projects, run agentchute uninstall --project-only in each before removing the program.")
 	}
-	work := false
-	kept := false
-	for _, group := range []string{"Stop", "Remove", "Edit", "Keep", "Left alone"} {
-		shown := false
-		for _, s := range append(p.steps, p.delayed...) {
-			if s.group != group {
-				continue
-			}
-			if !shown {
-				fmt.Println(group)
-				shown = true
-			}
-			reason := s.reason
-			if group == "Keep" {
-				kept = true
-			}
-			if p.tracked[s.path] && (group == "Remove" || group == "Edit") {
-				reason += " (in git: commit the change)"
-			}
-			fmt.Printf("  %s — %s\n", p.display(s.path), loop.OneLine(reason, 4096))
-			if s.run != nil || group == "Stop" {
-				work = true
-			}
+	work, kept := p.printGroups("")
+	problems := len(p.problems)
+	for _, q := range p.parents {
+		fmt.Printf("Parent folder %s (cleaned too)\n", q.name())
+		w, k := q.printGroups("  ")
+		if !w && !k && len(q.steps) == 0 {
+			fmt.Println("  Nothing left to do.")
 		}
+		work, kept = work || w, kept || k
+		problems += len(q.problems)
 	}
 	if kept {
 		switch {
@@ -381,10 +517,37 @@ func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
 	}
 	if blocker != nil {
 		p.blocked(blocker)
-	} else if !work && len(p.problems) == 0 {
+	} else if !work && problems == 0 {
 		fmt.Println("Nothing left to do.")
 	}
 	return work
+}
+
+func (p *uninstallPlan) printGroups(indent string) (work, kept bool) {
+	for _, group := range []string{"Stop", "Remove", "Edit", "Keep", "Left alone"} {
+		shown := false
+		for _, s := range append(p.steps, p.delayed...) {
+			if s.group != group {
+				continue
+			}
+			if !shown {
+				fmt.Println(indent + group)
+				shown = true
+			}
+			reason := s.reason
+			if group == "Keep" {
+				kept = true
+			}
+			if p.tracked[s.path] && (group == "Remove" || group == "Edit") {
+				reason += " (in git: commit the change)"
+			}
+			fmt.Printf("%s  %s — %s\n", indent, p.display(s.path), loop.OneLine(reason, 4096))
+			if s.run != nil || group == "Stop" {
+				work = true
+			}
+		}
+	}
+	return work, kept
 }
 
 var errUninstallSymlink = errors.New("symlink")
