@@ -175,9 +175,9 @@ func cmdUninstall(args []string) error {
 		p.machine()
 	}
 	p.reportLeftovers(root)
-	if p.root != "" || repo != "" {
-		p.parentFolders(root)
-	}
+	// However the folder was found, so repeating the typed command after a
+	// parent folder failed finds that folder again.
+	p.parentFolders(root)
 	p.stops, err = p.live()
 	all := map[int]uninstallLane{}
 	otherProjects := map[string]bool{}
@@ -361,7 +361,7 @@ var uninstallParentCeiling string
 func (p *uninstallPlan) parentFolders(start string) {
 	var dirs []string
 	for dir := filepath.Dir(start); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if setupPathsEquivalent(dir, p.home) || dir == uninstallParentCeiling {
+		if setupPathsEquivalent(dir, p.home) || uninstallParentCeiling != "" && setupPathsEquivalent(dir, uninstallParentCeiling) {
 			break
 		}
 		info, err := os.Lstat(dir)
@@ -387,7 +387,7 @@ func (p *uninstallPlan) parentFolders(start string) {
 		q.tracked = uninstallTracked(dir)
 		q.project()
 		q.reportLeftovers(dir)
-		work := len(q.problems) > 0
+		work := len(q.problems) > 0 || len(q.linkBlockers) > 0
 		for _, s := range append(q.steps, q.delayed...) {
 			work = work || s.run != nil
 		}

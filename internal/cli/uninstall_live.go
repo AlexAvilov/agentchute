@@ -48,12 +48,13 @@ var uninstallProcesses = func() (map[int]string, error) {
 
 var uninstallProcessStart = func(pid int) (time.Time, bool) {
 	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	// ps and Go must agree on the zone, whatever TZ the shell has.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
 	out, err := cmd.Output()
 	if err != nil {
 		return time.Time{}, false
 	}
-	started, err := time.ParseInLocation("Mon Jan _2 15:04:05 2006", strings.TrimSpace(string(out)), time.Local)
+	started, err := time.ParseInLocation("Mon Jan _2 15:04:05 2006", strings.TrimSpace(string(out)), time.UTC)
 	return started, err == nil
 }
 
@@ -311,14 +312,14 @@ func (p *uninstallPlan) checkRunner(cfg *loop.Config, id string, stops map[int]u
 	// After a reboot an old record can name a PID that now belongs to another
 	// program. Call the record a leftover only on positive proof: no fresh
 	// lease, a readable command line that never mentions agentchute, and a
-	// process that started well after the record was last written. A live
-	// runner rewrites its record, so it can never start after it.
+	// process that started after the record was last written. A live runner
+	// rewrites its record, so it can never start after it.
 	reused := false
 	if st != nil && st.RunnerPID > 0 && !fresh {
 		cmd := strings.ToLower(setupProcessCommandLine(st.RunnerPID))
 		info, err := os.Lstat(filepath.Join(cfg.AgentStateDir(id), "runner.json"))
 		started, ok := uninstallProcessStart(st.RunnerPID)
-		reused = strings.TrimSpace(cmd) != "" && !strings.Contains(cmd, "agentchute") && err == nil && ok && started.After(info.ModTime().Add(time.Minute))
+		reused = strings.TrimSpace(cmd) != "" && !strings.Contains(cmd, "agentchute") && err == nil && ok && started.After(info.ModTime().Add(5*time.Second))
 	}
 	if st != nil && st.RunnerPID > 0 && setupLocalHost(st.Host) && setupProcessAlive(st.RunnerPID) && !reused {
 		pid := st.RunnerPID

@@ -1853,3 +1853,54 @@ func TestUninstallParentIgnoresLoopDirEnv(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Repeating the command as typed, without the printed --control-repo, must
+// still find a parent folder that failed the first time.
+func TestUninstallParentRetryTypedCommand(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	f.parent()
+	notes := filepath.Join(f.base, "AGENTS.md")
+	if err := os.Chmod(notes, 0444); err != nil {
+		t.Fatal(err)
+	}
+	run := func() (out string, err error) {
+		withCwd(t, f.root, func() {
+			out, _, err = captureStdoutStderr(t, func() error { return cmdUninstall([]string{"--yes"}) })
+		})
+		return
+	}
+	out, err := run()
+	if err == nil || !strings.Contains(err.Error(), "incomplete uninstall") {
+		t.Fatal(err, out)
+	}
+	t.Logf("first: %v", err)
+	mustExist(t, f.bin)
+	out, err = run()
+	t.Logf("second err=%v\n%s", err, out)
+	if _, gone := os.Lstat(f.bin); os.IsNotExist(gone) && strings.Contains(string(mustRead(t, notes)), "agentchute-enrollment") {
+		t.Fatalf("program removed and complete=%v while the parent folder is still enrolled", strings.Contains(out, "Uninstall complete."))
+	}
+}
+
+// A parent folder whose only AgentChute text sits behind an outside link is
+// a blocker, never dropped silently.
+func TestUninstallParentOnlyOutsideLink(t *testing.T) {
+	f := newUninstall(t)
+	f.setup()
+	shared := filepath.Join(t.TempDir(), "dotfiles", "CLAUDE.md")
+	mustWrite(t, shared, []byte("<!-- agentchute-enrollment v3 begin -->\nold instructions\n<!-- agentchute-enrollment v3 end -->\n"))
+	if err := os.Symlink(shared, filepath.Join(f.base, "CLAUDE.md")); err != nil {
+		t.Fatal(err)
+	}
+	before := string(mustRead(t, shared))
+	out, err := f.run("--yes")
+	t.Logf("err=%v\n%s", err, out)
+	if string(mustRead(t, shared)) != before {
+		t.Fatal("file outside the folder was edited")
+	}
+	_, gone := os.Lstat(f.bin)
+	if os.IsNotExist(gone) && !strings.Contains(out, "CLAUDE.md links to") && !strings.Contains(out, filepath.Join(f.base, "CLAUDE.md")) {
+		t.Errorf("program removed; the linked parent CLAUDE.md with an AgentChute block is never mentioned")
+	}
+}
