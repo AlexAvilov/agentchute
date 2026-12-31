@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,7 +46,69 @@ var uninstallProcesses = func() (map[int]string, error) {
 	return procs, nil
 }
 
-type uninstallLane struct{ dir, kind string }
+var uninstallProcessDir = func(pid int) string {
+	if runtime.GOOS == "linux" {
+		dir, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		return dir
+	}
+	cmd := exec.Command("/usr/sbin/lsof", "-a", "-p", strconv.Itoa(pid), "-d", "cwd", "-Fn")
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8")
+	out, err := cmd.Output()
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "n/") {
+				return line[1:]
+			}
+		}
+	}
+	return ""
+}
+
+func uninstallRunnerRoot(pid int, cmd string) string {
+	root := setupCommandFlagValue(cmd, "--control-repo")
+	if root == "" {
+		root = setupCommandFlagValue(cmd, "--pool")
+	}
+	if root != "" && !filepath.IsAbs(root) && !strings.HasPrefix(root, "ssh://") {
+		if cwd := uninstallProcessDir(pid); cwd != "" {
+			return filepath.Join(cwd, root)
+		}
+	}
+	return root
+}
+
+// Discover only the runner's pool. Never inherit the uninstalling shell's
+// overrides or add this directory to the list of projects to clean.
+func uninstallRunnerPool(pid int, cmd string) (*loop.Config, string) {
+	root := uninstallRunnerRoot(pid, cmd)
+	if root != "" && !filepath.IsAbs(root) {
+		// A relative flag without a known cwd must never resolve in our shell.
+		return nil, root
+	}
+	ld := setupCommandFlagValue(cmd, "--loop-dir")
+	var cwd string
+	if root == "" {
+		if filepath.IsAbs(ld) {
+			root = filepath.Dir(filepath.Dir(ld))
+		} else {
+			cwd = uninstallProcessDir(pid)
+		}
+	}
+	cfg := discoverLocalRunnerPool(loop.DiscoverOpts{ControlRepoFlag: root, LoopDirFlag: ld, Cwd: cwd})
+	if cfg == nil {
+		if root == "" {
+			root = cwd
+		}
+		return nil, root
+	}
+	return cfg, cfg.ControlRepo
+}
+
+type uninstallLane struct{ project, loopDir, id, kind, token string }
+
+func (lane uninstallLane) description() string {
+	return loop.OneLine(fmt.Sprintf("%s %s in %s", lane.kind, lane.id, displayHomePath(lane.project)), 4096)
+}
 
 func (p *uninstallPlan) live() (map[int]uninstallLane, error) {
 	stops := map[int]uninstallLane{}
@@ -73,28 +136,58 @@ func (p *uninstallPlan) live() (map[int]uninstallLane, error) {
 		if err != nil {
 			return stops, err
 		}
-		var others []error
-		for pid, cmd := range processes {
-			if _, ok := stops[pid]; ok {
+		var pids []int
+		for pid := range processes {
+			if _, ok := stops[pid]; !ok {
+				pids = append(pids, pid)
+			}
+		}
+		sort.Ints(pids)
+		var blockers []error
+		for _, pid := range pids {
+			cmd := processes[pid]
+			if isUninstallProcess(cmd, "hub") {
+				blockers = append(blockers, fmt.Errorf("hub session (PID %d). Close that session, then run this again", pid))
 				continue
 			}
-			pool := setupCommandFlagValue(cmd, "--control-repo")
-			if pool == "" {
-				pool = setupCommandFlagValue(cmd, "--loop-dir")
+			id := setupCommandFlagValue(cmd, "--as")
+			cfg, folder := uninstallRunnerPool(pid, cmd)
+			if cfg != nil && isUninstallProcess(cmd, "serve") && p.otherRunner(cfg, pid, id, stops) {
+				continue
 			}
-			if pool == "" {
-				pool = setupCommandFlagValue(cmd, "--pool")
+			name := "agent"
+			if id != "" {
+				name += " " + loop.OneLine(id, 256)
 			}
-			if pool == "" {
-				pool = "unidentified pool"
+			if folder != "" {
+				name += " in " + loop.OneLine(displayHomePath(folder), 4096)
 			}
-			others = append(others, fmt.Errorf("%s has a running agent or hub session (PID %d), stop it first or use --project-only", pool, pid))
+			blockers = append(blockers, fmt.Errorf("cannot verify %s (PID %d). Close that agent, then run this again", name, pid))
 		}
-		if len(others) > 0 {
-			return stops, errors.Join(others...)
-		}
+		return stops, errors.Join(blockers...)
 	}
 	return stops, nil
+}
+
+func (p *uninstallPlan) otherRunner(cfg *loop.Config, pid int, id string, stops map[int]uninstallLane) bool {
+	ids := []string{id}
+	if id == "" {
+		// serve can receive the identity through its own environment.
+		if _, err := uninstallStat(cfg.ControlRepo, filepath.Join(cfg.LoopDir, "state")); err != nil {
+			return false
+		}
+		ids = setupStateAgentIDs(cfg)
+	} else if loop.ValidateAgentID(id) != nil {
+		return false
+	}
+	for _, agent := range ids {
+		if p.checkRunner(cfg, agent, stops, pid) == nil {
+			if _, ok := stops[pid]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *uninstallPlan) checkPool(cfg *loop.Config, stops map[int]uninstallLane) error {
@@ -146,55 +239,11 @@ func (p *uninstallPlan) checkPool(cfg *loop.Config, stops map[int]uninstallLane)
 		}
 	}
 	for _, id := range setupStateAgentIDs(cfg) {
-		dir := cfg.AgentStateDir(id)
-		for _, name := range []string{"runner.json", "poller.json", "serve.claim"} {
-			if info, err := uninstallStat(root, filepath.Join(dir, name)); err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			} else if !info.Mode().IsRegular() {
-				return fmt.Errorf("not a regular file: %s/%s", dir, name)
-			}
-		}
-		claim, err := loop.ReadServeClaim(cfg, id)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := p.checkRunner(cfg, id, stops, 0); err != nil {
 			return err
 		}
-		fresh := claim != nil && !loop.ClaimIsStale(claim, time.Now())
-		if fresh {
-			unknown, _ := setupHostSaysElsewhereUnknown(claim.Host)
-			if !setupLocalHost(claim.Host) || unknown {
-				return fmt.Errorf("active serve runner for %q on another host %q. Stop the remote runner or wait for its lease to expire", id, claim.Host)
-			}
-		}
-		runner := uninstallLane{dir, "local serve runner"}
-		st, err := loop.LoadRunnerState(cfg, id)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := checkUninstallPoller(cfg, id, stops); err != nil {
 			return err
-		}
-		if st != nil && st.RunnerPID > 0 && setupLocalHost(st.Host) && setupProcessAlive(st.RunnerPID) {
-			pid := st.RunnerPID
-			cmd := setupProcessCommandLine(pid)
-			unknown, _ := setupHostSaysElsewhereUnknown(st.Host)
-			if cfg.Remote != nil || unknown || !fresh || claim.ID != id || st.AgentID != id || claim.PID != pid || !isUninstallProcess(cmd, "serve") {
-				return fmt.Errorf("cannot safely stop runner PID %d for %s in %s, stop it first", pid, id, ld)
-			}
-			if path := setupCommandFlagValue(cmd, "--control-repo"); path != "" && !setupPathsEquivalent(path, root) {
-				return fmt.Errorf("runner PID %d belongs to another pool. Stop it first", pid)
-			}
-			if path := setupCommandFlagValue(cmd, "--loop-dir"); path != "" && !setupPathsEquivalent(path, ld) {
-				return fmt.Errorf("runner PID %d belongs to another loop directory. Stop it first", pid)
-			}
-			stops[pid] = runner
-		} else if fresh && (p.stops[claim.PID] != runner || setupProcessAlive(claim.PID)) {
-			return fmt.Errorf("active serve lease for %q has no matching local runner. Stop the runner or wait for the lease to expire", id)
-		}
-		if hb, err := loadLegacyPollerHeartbeat(cfg, id); err == nil && hb.PID > 0 && setupLocalHost(hb.Host) && setupProcessAlive(hb.PID) {
-			cmd := setupProcessCommandLine(hb.PID)
-			if unknown, _ := setupHostSaysElsewhereUnknown(hb.Host); unknown || !isUninstallProcess(cmd, "poller") || !setupCommandMatchesPool(cmd, "poller run", cfg) {
-				return fmt.Errorf("unrecognized poller process for %q. Stop it by hand first", id)
-			}
-			stops[hb.PID] = uninstallLane{dir, "legacy poller"}
 		}
 	}
 	for _, proc := range listPoolAgentchuteProcesses(cfg) {
@@ -205,24 +254,149 @@ func (p *uninstallPlan) checkPool(cfg *loop.Config, stops map[int]uninstallLane)
 	return nil
 }
 
-func (p *uninstallPlan) stop(current map[int]uninstallLane) error {
-	for pid := range current {
-		if err := setupSignalProcess(pid, syscall.SIGTERM); err != nil {
-			return fmt.Errorf("stop PID %d: %w", pid, err)
-		}
-		waitSetupProcessExit(pid, wipeProcessWait)
-		if setupProcessAlive(pid) {
-			return fmt.Errorf("runner PID %d did not exit after SIGTERM. Stop it by hand and run uninstall again", pid)
+func checkUninstallState(cfg *loop.Config, id string, names ...string) error {
+	for _, name := range names {
+		path := filepath.Join(cfg.AgentStateDir(id), name)
+		if info, err := uninstallStat(cfg.ControlRepo, path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else if !info.Mode().IsRegular() {
+			return fmt.Errorf("not a regular file: %s", path)
 		}
 	}
-	if len(current) > 0 {
-		current, err := p.live()
-		if err != nil {
-			return err
+	return nil
+}
+
+// A nonzero onlyPID limits the proof to one observed runner. Nothing else in
+// that project is being removed, so unrelated leases cannot block this stop.
+func (p *uninstallPlan) checkRunner(cfg *loop.Config, id string, stops map[int]uninstallLane, onlyPID int) error {
+	root, ld := cfg.ControlRepo, cfg.LoopDir
+	if err := checkUninstallState(cfg, id, "runner.json", "serve.claim"); err != nil {
+		return err
+	}
+	st, err := loop.LoadRunnerState(cfg, id)
+	if onlyPID != 0 && (st == nil || st.RunnerPID != onlyPID) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	claim, err := loop.ReadServeClaim(cfg, id)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	fresh := claim != nil && !loop.ClaimIsStale(claim, time.Now())
+	if fresh {
+		unknown, _ := setupHostSaysElsewhereUnknown(claim.Host)
+		if !setupLocalHost(claim.Host) || unknown {
+			return fmt.Errorf("active serve runner for %q on another host %q. Stop the remote runner or wait for its lease to expire", id, claim.Host)
 		}
-		if len(current) > 0 {
-			return errors.New("a new runner started, run uninstall again")
+	}
+	runner := uninstallLane{project: root, loopDir: ld, id: id, kind: "agent"}
+	if claim != nil {
+		runner.token = claim.ServeToken
+	}
+	if st != nil && st.RunnerPID > 0 && setupLocalHost(st.Host) && setupProcessAlive(st.RunnerPID) {
+		pid := st.RunnerPID
+		cmd := setupProcessCommandLine(pid)
+		unknown, _ := setupHostSaysElsewhereUnknown(st.Host)
+		if cfg.Remote != nil || unknown || !fresh || claim.ID != id || st.AgentID != id || claim.PID != pid || !isUninstallProcess(cmd, "serve") {
+			return fmt.Errorf("cannot safely stop runner PID %d for %s in %s, stop it first", pid, id, ld)
 		}
+		if as := setupCommandFlagValue(cmd, "--as"); as != "" && as != id {
+			return fmt.Errorf("runner PID %d has another agent name. Stop it first", pid)
+		}
+		if onlyPID != 0 && (strings.TrimSpace(st.Host) == "" || strings.TrimSpace(claim.Host) == "") {
+			return fmt.Errorf("missing host for runner PID %d", pid)
+		}
+		if path := uninstallRunnerRoot(pid, cmd); path != "" && (!filepath.IsAbs(path) || !setupPathsEquivalent(path, root)) {
+			return fmt.Errorf("runner PID %d belongs to another pool. Stop it first", pid)
+		}
+		if path := setupCommandFlagValue(cmd, "--loop-dir"); path != "" {
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(root, path)
+			}
+			if !setupPathsEquivalent(path, ld) {
+				return fmt.Errorf("runner PID %d belongs to another loop directory. Stop it first", pid)
+			}
+		}
+		stops[pid] = runner
+	} else if fresh && (p.stops[claim.PID] != runner || setupProcessAlive(claim.PID)) {
+		return fmt.Errorf("active serve lease for %q has no matching local runner. Stop the runner or wait for the lease to expire", id)
+	}
+	return nil
+}
+
+func checkUninstallPoller(cfg *loop.Config, id string, stops map[int]uninstallLane) error {
+	if err := checkUninstallState(cfg, id, "poller.json"); err != nil {
+		return err
+	}
+	if hb, err := loadLegacyPollerHeartbeat(cfg, id); err == nil && hb.PID > 0 && setupLocalHost(hb.Host) && setupProcessAlive(hb.PID) {
+		cmd := setupProcessCommandLine(hb.PID)
+		if unknown, _ := setupHostSaysElsewhereUnknown(hb.Host); unknown || !isUninstallProcess(cmd, "poller") || !setupCommandMatchesPool(cmd, "poller run", cfg) {
+			return fmt.Errorf("unrecognized poller process for %q. Stop it by hand first", id)
+		}
+		stops[hb.PID] = uninstallLane{project: cfg.ControlRepo, loopDir: cfg.LoopDir, id: id, kind: "legacy poller"}
+	}
+	return nil
+}
+
+func (p *uninstallPlan) stopOne(pid int, lane uninstallLane) error {
+	if !setupProcessAlive(pid) {
+		return nil
+	}
+	// Waiting for earlier agents can take seconds. Recheck this PID, including
+	// its lease token, immediately before signaling it.
+	cfg := &loop.Config{ControlRepo: lane.project, LoopDir: lane.loopDir}
+	verified := map[int]uninstallLane{}
+	var err error
+	if lane.kind == "legacy poller" {
+		err = checkUninstallPoller(cfg, lane.id, verified)
+	} else {
+		err = p.checkRunner(cfg, lane.id, verified, pid)
+	}
+	if err != nil || verified[pid] != lane {
+		if !setupProcessAlive(pid) {
+			return nil
+		}
+		return errors.New("can no longer verify this process")
+	}
+	if err := setupSignalProcess(pid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	waitSetupProcessExit(pid, wipeProcessWait)
+	if setupProcessAlive(pid) {
+		return errors.New("still running after SIGTERM")
+	}
+	return nil
+}
+
+func (p *uninstallPlan) stop(current map[int]uninstallLane) error {
+	if len(current) == 0 {
+		return nil
+	}
+	var pids []int
+	for pid := range current {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	for _, pid := range pids {
+		lane := current[pid]
+		if err := p.stopOne(pid, lane); err != nil {
+			return fmt.Errorf("could not stop %s (PID %d), %w. No files changed. Close it and retry with %s", lane.description(), pid, err, p.retry)
+		}
+		fmt.Printf("Stopped %s (PID %d).\n", lane.description(), pid)
+	}
+	remaining, err := p.live()
+	if err == nil && len(remaining) > 0 {
+		err = errors.New("a new runner started")
+	}
+	if err != nil {
+		return fmt.Errorf("%w. No files changed. Retry with %s", err, p.retry)
 	}
 	return nil
 }

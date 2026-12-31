@@ -53,9 +53,11 @@ Give the coordinator the example request above. Check your setup with `agentchut
 
 ## Uninstall
 
-From a regular terminal outside an `ac serve` agent pane, run `agentchute uninstall --dry-run` to preview the plan. By default it covers this project and the machine. Outside a project it covers only the machine. Other projects are not tracked, so run `agentchute uninstall --project-only` in each of them first.
+From a regular terminal outside an `ac serve` agent pane, run `agentchute uninstall --dry-run` to preview what will stop, change or stay. Run `agentchute uninstall` to review the plan and confirm. **By default it stops running AgentChute agents across this machine**, including those in other projects. The plan lists each agent, project folder and process ID. Close any hub sessions, agents connected to a hub or other agents it cannot verify and try again.
 
-Run `agentchute uninstall` to stop this pool's local runners and remove AgentChute hooks, enrollment blocks, the installed `AGENTCHUTE.md`, empty mailboxes, managed `PATH` entries, the `ac` launcher and the `agentchute` binary. It keeps mail, unsent drafts, backups and local hub credentials. Add `--purge` to delete those too. With `--project-only`, both modes leave the binary and user settings installed.
+To stop agents and remove AgentChute files in only one project, run `agentchute uninstall --project-only` there. This leaves the program and user settings installed. Other projects keep their files even when their agents stop. To clean those projects too, run `--project-only` in each before removing the program. Projects without running agents may be missing from the plan.
+
+Uninstall removes the current project's hooks, enrollment blocks, installed `AGENTCHUTE.md` and empty mailboxes. Outside a project it skips project cleanup. A machine uninstall also removes managed `PATH` entries, the `ac` launcher and the `agentchute` binary. It keeps mail, unsent drafts, backups and local hub credentials. Add `--purge` to delete those too.
 
 Review the plan before confirming. It lists what stays, including unrelated rules and any backup holding your only copy of earlier hooks. On a hub client, the plan prints the `agentchute hub authorize --revoke` command to run on the hub. If tracked project files change, commit those changes in Git.
 

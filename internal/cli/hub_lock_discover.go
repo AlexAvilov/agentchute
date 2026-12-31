@@ -45,6 +45,16 @@ func discoverConfig(opts loop.DiscoverOpts) (*loop.Config, error) {
 	return cfg, nil
 }
 
+// Uninstall can inspect a local runner without taking a hub lock. Reject
+// remote results here so the caller can never use an unlocked hub config.
+func discoverLocalRunnerPool(opts loop.DiscoverOpts) *loop.Config {
+	cfg, err := loop.Discover(opts)
+	if err != nil || cfg.Remote != nil {
+		return nil
+	}
+	return cfg
+}
+
 // heldHubLocks holds what discoverConfig acquired until the command ends. A
 // command is one process, so this is process state by nature; the mutex is for
 // the handlers that discover from more than one goroutine.

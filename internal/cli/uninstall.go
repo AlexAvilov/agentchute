@@ -19,23 +19,27 @@ import (
 
 const uninstallHelp = `Usage: agentchute uninstall [--control-repo DIR] [--project-only] [--purge] [--dry-run] [--yes]
 
-Stop this project's local runners and remove AgentChute hooks, enrollment
-blocks, AGENTCHUTE.md, PATH entries, launchers and the program. Outside a
-project, only machine settings and software are removed. Run from a regular
-terminal outside an agent's pane. No hub connection is needed.
+Run from a regular terminal outside an agent's pane. Review the plan before
+confirming. By default, uninstall stops running AgentChute agents on this
+machine, including those in other projects. It removes this project's hooks,
+enrollment blocks and installed AGENTCHUTE.md, plus managed PATH entries,
+launchers and the program. Outside a project, it skips project cleanup.
+
+Other projects keep their files. To clean them too, run
+agentchute uninstall --project-only in each before removing the program.
+Close any hub sessions or agents the plan cannot verify and try again.
+Uninstall never connects to a hub.
 
 Plain removal keeps mail, unsent drafts, backups and local hub credentials.
 Backups holding your only copy of earlier hooks always stay.
 
   --control-repo DIR  use this checkout instead of the Git root or current folder
-  --project-only      clean this project and leave user settings and software installed
+  --project-only      stop agents and clean files only in this project
+                      keep user settings and the program
   --purge             also delete mail, unsent drafts and AgentChute backups
                       and, unless --project-only is set, hub keys and pinned hosts
   --dry-run           print the plan without changing anything
-  --yes               apply the plan without asking for confirmation
-
-Other projects are not tracked. Run agentchute uninstall --project-only in
-each of them before removing the program.`
+  --yes               apply the plan, including stops, without asking`
 
 type uninstallStep struct {
 	group, path, reason string
@@ -170,10 +174,14 @@ func cmdUninstall(args []string) error {
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
+	otherProjects := map[string]bool{}
 	for _, pid := range pids {
 		lane := p.stops[pid]
-		description := fmt.Sprintf("%s for %s (%s)", lane.kind, filepath.Base(lane.dir), p.display(lane.dir))
-		p.note("Stop", description, fmt.Sprintf("PID %d", pid))
+		p.note("Stop", lane.description(), fmt.Sprintf("PID %d", pid))
+		if !p.projectOnly && !otherProjects[lane.project] && !setupPathsEquivalent(lane.project, p.root) {
+			otherProjects[lane.project] = true
+			p.left(lane.project, "AgentChute files stay. To remove them, run agentchute uninstall --project-only there first")
+		}
 	}
 	err = errors.Join(err, p.hubBlockers(), errors.Join(p.linkBlockers...))
 	work := p.print(err, dry, yes)
@@ -181,7 +189,7 @@ func cmdUninstall(args []string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return errUninstallBlocked
 	}
 	if !work {
 		if len(p.problems) > 0 {
@@ -190,14 +198,24 @@ func cmdUninstall(args []string) error {
 		return nil
 	}
 	if !yes {
-		question := "Apply this uninstall plan? [y/N] "
+		question := "Apply this uninstall plan"
 		if p.purge {
-			question = "Delete the listed mail, keys and backups permanently and uninstall? [y/N] "
+			items := "the listed mail, keys and backups"
 			if p.projectOnly {
-				question = "Delete this project's mail, state and backups permanently and uninstall? [y/N] "
+				items = "this project's mail, state and backups"
 			}
+			question += ", permanently deleting " + items
 		}
-		ok, err := uninstallConfirm(question)
+		if n := len(p.stops); n > 0 {
+			noun := "agents"
+			if n == 1 {
+				noun = "agent"
+			}
+			question = fmt.Sprintf("Stop %d running %s and %s", n, noun, strings.ToLower(question))
+		} else {
+			question = "No running agents to stop. " + question
+		}
+		ok, err := uninstallConfirm(question + "? [y/N] ")
 		if err != nil {
 			return err
 		}
@@ -212,7 +230,7 @@ func cmdUninstall(args []string) error {
 	}
 	for pid, desc := range current {
 		if p.stops[pid] != desc {
-			return p.blocked(fmt.Errorf("a new AgentChute process (PID %d) started during confirmation. Nothing changed. Run uninstall again", pid))
+			return p.blocked(fmt.Errorf("a new AgentChute process (PID %d) started during confirmation. Run uninstall again", pid))
 		}
 	}
 	release, err := p.lockHubs()
@@ -221,7 +239,7 @@ func cmdUninstall(args []string) error {
 	}
 	defer release()
 	if err := p.stop(current); err != nil {
-		return p.blocked(err)
+		return err
 	}
 	for i, s := range append(p.steps, p.delayed...) {
 		if i >= len(p.steps) && len(p.problems) > 0 {
@@ -308,12 +326,14 @@ func (p *uninstallPlan) displayError(err error) string {
 	return strings.ReplaceAll(text, p.home+"/", "~/")
 }
 
+var errUninstallBlocked = errors.New("cannot run now. Nothing changed.")
+
 func (p *uninstallPlan) blocked(err error) error {
 	fmt.Println("Cannot run now")
 	for _, line := range strings.Split(p.displayError(err), "\n") {
 		fmt.Printf("  %s\n", loop.OneLine(line, 4096))
 	}
-	return err
+	return errUninstallBlocked
 }
 
 func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
@@ -321,10 +341,10 @@ func (p *uninstallPlan) print(blocker error, dry, yes bool) bool {
 	if p.root != "" {
 		fmt.Printf("Project %s\n", loop.OneLine(displayHomePath(p.root), 4096))
 	} else if !p.projectOnly {
-		fmt.Printf("No project found in %s. Only machine settings and software are in scope.\n", p.display(p.checkout))
+		fmt.Printf("No project found in %s. Only running agents, machine settings and software are in scope.\n", p.display(p.checkout))
 	}
 	if !p.projectOnly {
-		fmt.Println("Other projects and checkouts are not tracked. Run agentchute uninstall --project-only in each first.")
+		fmt.Println("Projects without running agents are not listed. To clean other projects, run agentchute uninstall --project-only in each before removing the program.")
 	}
 	work := false
 	kept := false

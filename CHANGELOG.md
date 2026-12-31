@@ -4,6 +4,13 @@ All releases of the agentchute reference CLI. The protocol spec itself ([`AGENTC
 
 The repo follows a release-squash convention: each release lands on `main` as a single squash commit, then is tagged. Intermediate tags between release squashes (e.g., feature branches) are not part of the main release history. (v0.9.0 was landed as a sequence of dual-gated PRs rather than one squash.)
 
+## v1.9.1 (2026-12-31) — uninstall with agents in other projects
+
+- **Running agents.** `agentchute uninstall` lists verified local agents across projects by name, folder and process ID. The confirmation asks whether to stop the listed agents and apply the plan. Other projects keep their files. `--project-only` still limits the entire operation to one project.
+- **Blockers.** Hub sessions and agents that cannot be verified are listed once with a next step. Uninstall checks again after confirmation and cancels if another agent started.
+
+The mail format, SSH wire and registration format are unchanged. See the [upgrade instructions](docs/releases/v1.9.1.md).
+
 ## v1.9.0 (2026-12-30) — uninstall
 
 - **Uninstall.** Added `agentchute uninstall` (`--dry-run`, `--project-only`, `--purge`, `--yes`) to stop local runners and remove managed files, hooks, PATH entries, launchers and the binary. Plain removal keeps mail, unsent drafts, backups and local hub credentials. `--purge` deletes them except for backups holding your only copy of earlier hooks.
